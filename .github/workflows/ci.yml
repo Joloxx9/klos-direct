@@ -7,13 +7,22 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or pull request cancels the run it supersedes. Each run on main has a group of its own, so no
+# run there is cancelled or held back, and every commit on main keeps its own result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  # Builds the C ABI as a c-archive for every Apple slice, tvOS first, then links a minimal C program against each archive
-  # with the slice's SDK (stock Go building for tvOS is unproven, and a failure there stops the build). Only macOS with
-  # Xcode can run this; every other check runs on the lab host.
-  apple-link:
+  # Builds the C ABI as a c-archive for every Apple slice, tvOS first (stock Go building for tvOS is unproven, and a failure there
+  # stops the build), links a minimal C program against each archive with the slice's SDK, and packs the slices as an XCFramework.
+  # Then it checks the Swift package's copy of shunpike's glue, runs the package's checks on the iOS simulator, and builds the
+  # example app against the package for every slice and archives it, so each XCFramework slice, the module map's link lines and
+  # the privacy manifest are proven by a real consumer. One job for all of it: macos-26 runners are slow to assign, and these
+  # steps share the five-slice build. Only macOS with Xcode can run any of it; the Linux jobs below run every other check.
+  apple-package:
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       GOTOOLCHAIN: local
       GOWORK: "off"
@@ -23,13 +32,154 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: tvOS device
-        run: scripts/build-apple.sh tvos-arm64 "$RUNNER_TEMP/slices"
-      - name: tvOS simulator
-        run: scripts/build-apple.sh tvos-arm64-simulator "$RUNNER_TEMP/slices"
-      - name: iOS device
-        run: scripts/build-apple.sh ios-arm64 "$RUNNER_TEMP/slices"
-      - name: iOS simulator
-        run: scripts/build-apple.sh ios-arm64-simulator "$RUNNER_TEMP/slices"
-      - name: macOS
-        run: scripts/build-apple.sh macos-arm64_x86_64 "$RUNNER_TEMP/slices"
+      - name: Swift glue equals shunpike's
+        run: scripts/check-glue.sh
+      - name: XCFramework
+        run: scripts/build-xcframework.sh "$RUNNER_TEMP/xcframework"
+      - name: Key store and client checks on the iOS simulator
+        run: scripts/run-apple-checks.sh "$RUNNER_TEMP/checks"
+      - name: Example app, every slice
+        run: scripts/build-example-apple.sh "$RUNNER_TEMP/example"
+      - name: Example app on the iOS simulator
+        run: scripts/run-example-apple.sh "$RUNNER_TEMP/example"
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Apple package"
+            echo "- The key store checks ran on the iOS simulator only. On macOS the data protection keychain needs a signed, provisioned process, so the package is built for macOS and its key store checks are not run: a gap."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Checks the Go module: formatting, vet and the tests under the race detector. Then it builds the C ABI as a linux/amd64
+  # c-archive and runs a C caller against it (scripts/check-cabi.sh), and checks that go.mod's replace lines are the pinned
+  # shunpike's: a dependency's replace lines do not reach its consumers, so go.mod copies them, and the copy has drifted before.
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: gofmt
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            echo "FAIL gofmt would change these files:" >&2
+            echo "$files" >&2
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: Tests with the race detector
+        run: go test -race ./...
+      - name: C ABI
+        run: scripts/check-cabi.sh "$RUNNER_TEMP/cabi"
+      - name: Replace lines equal the pinned shunpike's
+        run: |
+          set -o pipefail
+          replaces() { go mod edit -json "$@" | jq '.Replace // [] | sort_by(.Old.Path, .Old.Version)'; }
+          shunpike_mod=$(go list -m -f '{{.GoMod}}' github.com/darthShadow/shunpike)
+          if [ ! -f "$shunpike_mod" ]; then
+            echo "FAIL the pinned shunpike's go.mod is not in the module cache (go list -m printed '$shunpike_mod')" >&2
+            exit 1
+          fi
+          # Captured first, so a failed read fails the step instead of comparing two empty lists.
+          want=$(replaces "$shunpike_mod")
+          got=$(replaces)
+          if ! diff -u <(printf '%s\n' "$want") <(printf '%s\n' "$got"); then
+            echo "FAIL go.mod's replace lines differ from the pinned shunpike's (- shunpike, + go.mod): copy them into go.mod" >&2
+            exit 1
+          fi
+          echo "ok: go.mod's replace lines equal the pinned shunpike's"
+
+  # Reports known vulnerabilities in the Go code silo-direct ships: govulncheck's source analysis of ./silodirect, its
+  # dependencies' code included, as it builds for Android and iOS on arm64 with cgo off. It does not scan the release binaries,
+  # and the development tools (cmd/conformance, examples/mockserver) are left out. A job of its own, so a newly published
+  # advisory shows as this check going red, apart from the checks of the change itself.
+  vulncheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: govulncheck on the shipped targets
+        run: |
+          GOBIN=$RUNNER_TEMP/bin go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 "$RUNNER_TEMP/bin/govulncheck" ./silodirect
+          GOOS=ios GOARCH=arm64 CGO_ENABLED=0 "$RUNNER_TEMP/bin/govulncheck" ./silodirect
+
+  # Builds the AAR in the publication format and checks that each ABI's native library in it is 16 KB aligned. Then, on an
+  # emulator of one API level, it runs the library's instrumented tests and the example app in its three modes, each script
+  # booting its own emulator as it does on a developer's machine. One job per API level: each gets a fresh runner with room for
+  # one system image, and a failure on one level still reports the other. The build and the alignment check come before the
+  # system image download, so a broken build goes red in minutes. A failed test step still lets the example steps run.
+  android:
+    name: android (API ${{ matrix.api }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [24, 36]
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+      AAR_VERSION: 0.0.0-dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: SDK tools on PATH, the pinned NDK
+        run: |
+          sdkmanager=$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager
+          printf '%s\n' "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >>"$GITHUB_PATH"
+          ndk=$(sed -n 's/^silodirect\.ndkVersion=//p' android/gradle.properties)
+          # Later steps use the pinned NDK, the alignment check's llvm-readelf included, not the image's default one.
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >>"$GITHUB_ENV"
+          # The runner image ships this NDK today; a later image may not.
+          if [ ! -d "$ANDROID_HOME/ndk/$ndk" ]; then
+            yes | "$sdkmanager" --licenses >/dev/null
+            "$sdkmanager" --install "ndk;$ndk"
+          fi
+      - name: AAR
+        run: scripts/build-aar.sh "$RUNNER_TEMP/aar" "$AAR_VERSION"
+      - name: 16 KB alignment of the published AAR's native libraries
+        run: |
+          lib=$RUNNER_TEMP/aar-jni
+          unzip -q -o "$RUNNER_TEMP/aar/repo/org/siloserver/direct-android/$AAR_VERSION/direct-android-$AAR_VERSION.aar" 'jni/*' -d "$lib"
+          scripts/check-elf-align.sh "$lib/jni/arm64-v8a/libgojni.so" "$lib/jni/armeabi-v7a/libgojni.so" "$lib/jni/x86_64/libgojni.so"
+      - name: KVM, the emulator and the API ${{ matrix.api }} system image
+        id: emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          yes | sdkmanager --licenses >/dev/null
+          scripts/sdk-install.sh emulator "system-images;android-${{ matrix.api }};google_apis;x86_64"
+          # The emulator wants several GB free beside its data partition (scripts/start-emulator.sh); this shows what is left where
+          # the virtual device lives (${TMPDIR:-/tmp}/android-home) and on the other disks.
+          df -h "${TMPDIR:-/tmp}" / /mnt || true
+      - name: Instrumented tests
+        run: scripts/run-android-tests.sh "$RUNNER_TEMP/tests" "$RUNNER_TEMP/aar" ${{ matrix.api }}
+      - name: Example app, direct
+        if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
+        run: scripts/run-example-android.sh "$RUNNER_TEMP/example-direct" "$RUNNER_TEMP/aar/repo" "$AAR_VERSION" ${{ matrix.api }} direct
+      - name: Example app, local network denied
+        if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
+        run: scripts/run-example-android.sh "$RUNNER_TEMP/example-denied" "$RUNNER_TEMP/aar/repo" "$AAR_VERSION" ${{ matrix.api }} local-denied
+      - name: Example app, local network timeout
+        if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
+        run: scripts/run-example-android.sh "$RUNNER_TEMP/example-timeout" "$RUNNER_TEMP/aar/repo" "$AAR_VERSION" ${{ matrix.api }} local-timeout

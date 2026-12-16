@@ -4,8 +4,8 @@
 # Usage: scripts/build-android.sh OUT_DIR
 #   OUT_DIR  receives silodirect.aar (and bin/, the two pinned tools built from go.mod)
 #
-# Needs Go, a JDK with javac, the Android SDK (ANDROID_HOME) and an NDK r28 or later
-# (ANDROID_NDK_HOME, else the newest under $ANDROID_HOME/ndk). The androidcheck image has all of them.
+# Needs Go, a JDK with javac, the Android SDK (ANDROID_HOME) and, under $ANDROID_HOME/ndk, the NDK that android/gradle.properties
+# names in silodirect.ndkVersion (r28 or later). The android job in .github/workflows/ci.yml sets all of them up.
 set -euo pipefail
 
 out=${1:?usage: build-android.sh OUT_DIR}
@@ -14,6 +14,14 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$out/bin"
 out=$(cd "$out" && pwd)
 cd "$root"
+
+# Bind with the NDK the library build uses, whatever ANDROID_NDK_HOME says on entry: GitHub's Ubuntu runners point it at an older one.
+ndk=$(sed -n 's/^silodirect\.ndkVersion=//p' android/gradle.properties)
+export ANDROID_NDK_HOME=${ANDROID_HOME:?set ANDROID_HOME to the Android SDK}/ndk/${ndk:?android/gradle.properties names no silodirect.ndkVersion}
+[[ -d $ANDROID_NDK_HOME ]] || {
+	echo "FAIL build-android: NDK $ndk is not installed: sdkmanager --install 'ndk;$ndk'" >&2
+	exit 1
+}
 
 # gomobile finds gobind on PATH, so build both tools at the versions go.mod pins into a private bin directory.
 go build -o "$out/bin/" golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
