@@ -13,6 +13,9 @@ import org.json.JSONObject
 import org.siloserver.direct.Action
 import org.siloserver.direct.ConnectionPath
 import org.siloserver.direct.Intent
+import org.siloserver.direct.MediaAuthorization
+import org.siloserver.direct.MediaTransport
+import org.siloserver.direct.PlanRoute
 import org.siloserver.direct.SiloDirectClient
 import java.net.HttpURLConnection
 import java.net.URL
@@ -51,7 +54,7 @@ class Integration(private val context: Context, private val config: ExampleConfi
     private suspend fun walk(onPlayer: (ExoPlayer) -> Unit) {
         // 1. Create one client per server and account. The storage key names both and holds no secret: the node key is
         //    stored under it, so the same name finds the same key on the next launch.
-        val client = SiloDirectClient(context, config.baseUrl, DEVICE_ID, "${config.baseUrl}|example-account")
+        val client = SiloDirectClient.create(context, config.baseUrl, DEVICE_ID, "${config.baseUrl}|example-account")
         try {
             playOnce(client, onPlayer)
         } finally {
@@ -79,14 +82,16 @@ class Integration(private val context: Context, private val config: ExampleConfi
         //    and never waits, so the example gives the engine a few seconds to find the direct path first, as the time
         //    between a detail screen and a Play tap does in an app.
         waitForDirectAdvice(client, seconds = 20)
-        val transport = client.mediaTransport()
+        val startAdvice = client.mediaTransport()
+        // A direct-only device that found no path must not start: a real app tells the user and offers the switch to Automatic.
+        if (startAdvice.stop) throw ServerProblem("direct_only_stop")
+        val transport = startAdvice.mediaTransport
         result.put("transport", transport.wire)
 
         // 6. Start playback with that transport and open the plan the server answers with.
         val start = JSONObject(post("/api/v2/playback/start", JSONObject().put("item_id", config.itemId).put("media_transport", transport.wire)))
         val plan = start.optJSONObject("playback_plan") ?: throw ServerProblem("no_playback_plan")
-        val openedPlanId = plan.getString("plan_id")
-        val route = client.openPlan(plan.toString())
+        val route = client.openPlan(plan.toString(), MediaAuthorization(config.token))
         result.put("executor", route.executor.name.lowercase())
         val stream = JSONObject(route.plan).getJSONObject("stream")
         val url = resolve(stream.getString("url"))
@@ -94,16 +99,17 @@ class Integration(private val context: Context, private val config: ExampleConfi
         result.put("stream_is_loopback", url.startsWith("http://127.0.0.1:"))
         result.put("stream_protocol", stream.optString("protocol"))
 
-        // 7. Play. A gateway plan's URLs are loopback URLs and carry no credential: attach the app's own headers to every
-        //    media request, as the server expects them. The gateway forwards them to the server unchanged.
-        val playing = play(url, onPlayer)
+        // 7. Play. A gateway plan's URLs are loopback URLs and carry no credential, and the player attaches none: the gateway
+        //    sends the media authorization given to openPlan on every media request of the route. A regular plan (executor
+        //    app) is the app's own request, so the app signs it as it signs the rest of its API calls.
+        val playing = play(url, route.executor, onPlayer)
         result.put("played_seconds", waitUntilPlaying(playing, client))
 
         // 8. Keep acting on the status while playing, then end: stop the player, then close the plan.
         actOnActions(client)
         sample(client)
         withContext(Dispatchers.Main) { playing.pause() }
-        client.closePlan(openedPlanId)
+        client.closePlan(route)
     }
 
     // region Actions
@@ -114,7 +120,7 @@ class Integration(private val context: Context, private val config: ExampleConfi
             when (action) {
                 is Action.Enroll -> try {
                     // The action's reason is for the app's log. It never goes to the server.
-                    val answer = JSONObject(post("/api/v2/direct-connections/enrollment", JSONObject().put("node_key", action.nodeKey).put("connection_path", action.connectionPath)))
+                    val answer = JSONObject(post("/api/v2/direct-connections/enrollment", JSONObject().put("node_key", action.nodeKey).put("connection_path", action.connectionPath.wire)))
                     val expires = parseExpiry(answer.getString("expires_at"))
                     client.setTicket(action.enrollId, answer.getString("ticket"), expires)
                 } catch (problem: ServerProblem) {
@@ -135,18 +141,18 @@ class Integration(private val context: Context, private val config: ExampleConfi
     // The facts are for the app's own UI and logs; the example keeps the ones it saw, so the CI job can read them. An app watches
     // Status.generation instead of polling.
     private val factsSeen = linkedSetOf<String>()
-    private var advice = ""
+    private var advice = MediaTransport.REGULAR
 
     private fun sample(client: SiloDirectClient) {
         val status = runCatching { client.status() }.getOrNull() ?: return
-        factsSeen.addAll(status.facts)
+        factsSeen.addAll(status.facts.map { it.wire })
         advice = status.advice
     }
 
     private suspend fun waitForDirectAdvice(client: SiloDirectClient, seconds: Int) {
         repeat(seconds * 5) {
             sample(client)
-            if (advice == "direct") return
+            if (advice == MediaTransport.DIRECT) return
             delay(200)
         }
     }
@@ -202,9 +208,10 @@ class Integration(private val context: Context, private val config: ExampleConfi
     /** A gateway plan's URL is absolute. A regular plan's is relative to the API root, as the server sent it. */
     private fun resolve(url: String): String = if (url.startsWith("/")) config.baseUrl.trimEnd('/') + "/api/v2" + url else url
 
-    private suspend fun play(url: String, onPlayer: (ExoPlayer) -> Unit): ExoPlayer = withContext(Dispatchers.Main) {
+    private suspend fun play(url: String, executor: PlanRoute.Executor, onPlayer: (ExoPlayer) -> Unit): ExoPlayer = withContext(Dispatchers.Main) {
+        // A gateway plan's media carries the app's credentials from the gateway, so the player sends none. A regular plan's
         // DefaultHttpDataSource sends the app's own headers with every request of the media item.
-        val headers = mapOf("Authorization" to "Bearer ${config.token}", "X-Silo-Device-Id" to DEVICE_ID)
+        val headers = if (executor == PlanRoute.Executor.GATEWAY) emptyMap() else mapOf("Authorization" to "Bearer ${config.token}", "X-Silo-Device-Id" to DEVICE_ID)
         val source = DefaultMediaSourceFactory(DefaultHttpDataSource.Factory().setDefaultRequestProperties(headers))
         val exo = ExoPlayer.Builder(context).setMediaSourceFactory(source).build()
         exo.volume = 0f

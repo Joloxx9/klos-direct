@@ -4,8 +4,9 @@
 // capability document, maps enrollment results and problem codes, projects V3
 // playback plans onto core routes, and encodes the core's status for the Kotlin and
 // Swift clients as the JSON of contract v1. Every call that can fail returns an
-// error whose text is a code (stale, closed, plan_not_runnable, invalid_argument,
-// not_ready, internal), then optionally ": " and a detail that holds no header
+// error whose text is JSON, {"code":"<code>","detail":"<detail>"} (the codes are
+// stale, closed, plan_not_runnable, invalid_argument, not_ready, cancelled and
+// internal), with no detail member when there is none; a detail holds no header
 // value, token or URL query.
 package silodirect
 
@@ -25,6 +26,7 @@ import (
 	"github.com/darthShadow/shunpike/device"
 
 	"github.com/Silo-Server/silo-direct/internal/capability"
+	"github.com/Silo-Server/silo-direct/internal/mediaauth"
 	wireplan "github.com/Silo-Server/silo-direct/internal/plan"
 	"github.com/Silo-Server/silo-direct/internal/redact"
 )
@@ -41,20 +43,37 @@ type core interface {
 	SetHost(device.Host) error
 	SetStrict(bool)
 	SetLocalRoute(bool)
+	SetBackgroundMedia(bool)
 	SetCredential(requestID string, h http.Header, expires time.Time) error
 	RefuseCredential(requestID, reason string) error
+	DeferCredential(requestID string) error
 	RotateKey(requestID string) error
 	NodeKey() []byte
 	NoteIntent(device.Intent)
 	Advise(context.Context) device.Advice
-	OpenRoute(device.Route) ([]string, error)
-	Abandon(id, reason string)
-	CloseRoute(id string)
+	StageRoute(ctx context.Context, r device.Route) (wireplan.Staged, error)
+	FailOpen(id, reason string) device.RouteRef
+	CloseRoute(device.RouteRef)
 	RecordReading(device.Reading) error
+	FailSample(sampleID string) error
+	DismissAction(actionID, routeID string) error
+	SetRouteHeaders(ref device.RouteRef, h http.Header, resources []http.Header) error
 	Comparison() device.Comparison
 	Status() device.Status
 	WaitChange(ctx context.Context, after int64) (int64, error)
 	Close() error
+}
+
+// realCore is the device core as the facade's core interface wants it: StageRoute
+// returns the plan package's Staged, which *device.Staged satisfies.
+type realCore struct{ *device.Client }
+
+func (r realCore) StageRoute(ctx context.Context, rt device.Route) (wireplan.Staged, error) {
+	s, err := r.Client.StageRoute(ctx, rt)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // Client is one server and account's Direct media client.
@@ -65,10 +84,24 @@ type Client struct {
 	strict atomic.Bool
 	// seen is the newest Status generation the app has read or waited for.
 	seen atomic.Int64
+	// closed is set when Close begins; calls that start after it return closed.
+	closed atomic.Bool
+	// calls tracks the calls an app can cancel.
+	calls *calls
+	// deviceID is the value of the X-Silo-Device-Id header on every media and probe request.
+	deviceID string
 
-	mu     sync.Mutex
-	plans  map[string]string // session ID to the plan ID open for it
-	probes int               // numbers the probe routes
+	// mu is the session lock: it guards every field below and is held across a plan's
+	// activation, so the swap of a session's live open is one step. It sits above the
+	// core's locks: the facade calls the core under it, and the core never calls back.
+	mu       sync.Mutex
+	staged   map[string]*planOpen         // handle to a staged plan that nothing activated yet
+	live     map[string]*planOpen         // handle to an open that is live
+	sessions map[string]*planOpen         // session ID to the open that is live for it
+	failed   map[string][]device.RouteRef // session ID to the opens that failed and wait for a successor
+	probes   int                          // numbers the probe routes
+	// activations counts the plans activated, so a failed open can tell whether a successor went live while the core raised its action.
+	activations uint64
 }
 
 // New creates a client. It opens nothing on the network.
@@ -83,6 +116,9 @@ func New(c *Config) (*Client, error) {
 	if n := len(c.DeviceID); n < 1 || n > 128 {
 		return nil, invalid("the device ID is 1 to 128 characters")
 	}
+	if err := mediaauth.DeviceID(c.DeviceID); err != nil {
+		return nil, invalid(err.Error())
+	}
 	dcfg := device.Config{NodeKey: c.NodeKey}
 	if c.Debug {
 		// Each line names the device, so a log that two clients in one process write can be told apart.
@@ -92,11 +128,14 @@ func New(c *Config) (*Client, error) {
 	if err != nil {
 		return nil, coded(err)
 	}
-	return newClient(dc, base), nil
+	return newClient(realCore{dc}, base, c.DeviceID), nil
 }
 
-func newClient(c core, base *url.URL) *Client {
-	return &Client{core: c, base: base, plans: map[string]string{}}
+func newClient(c core, base *url.URL, deviceID string) *Client {
+	return &Client{
+		core: c, base: base, deviceID: deviceID, calls: newCalls(),
+		staged: map[string]*planOpen{}, live: map[string]*planOpen{}, sessions: map[string]*planOpen{}, failed: map[string][]device.RouteRef{},
+	}
 }
 
 // parseBase checks the saved base URL: an http or https URL with a host and no
@@ -113,7 +152,7 @@ func parseBase(raw string) (*url.URL, error) {
 // Config holds what New needs.
 type Config struct {
 	BaseURL  string // the saved base URL; https only (rule 8)
-	DeviceID string // the app's X-Silo-Device-Id value
+	DeviceID string // the app's X-Silo-Device-Id value, which the gateway sends on Direct media and probe requests
 	NodeKey  []byte // 32-byte node private key from the shim's store; empty makes a new one
 	// Debug writes the engine's debug log (path discovery, endpoints, denied sends, rebinds), each line tagged with the device ID,
 	// to standard error, which gomobile sends to logcat on Android. It is for diagnosing a device and holds addresses and node
@@ -157,6 +196,11 @@ func (c *Client) connectionPath() string {
 // SetLocalRoute takes the app's Local route state.
 func (c *Client) SetLocalRoute(active bool) { c.core.SetLocalRoute(active) }
 
+// SetBackgroundMedia takes this client's claim that it plays media while the app is
+// in the background. While the claim holds, the client keeps its gateway listener and
+// engine; another client's claim does not keep this one. Close drops the claim.
+func (c *Client) SetBackgroundMedia(playing bool) { c.core.SetBackgroundMedia(playing) }
+
 // SetTicket answers an enroll action. ErrStale if the enroll action was superseded.
 func (c *Client) SetTicket(enrollID, ticket string, expiresAtUnixMs int64) error {
 	if ticket == "" {
@@ -169,8 +213,10 @@ func (c *Client) SetTicket(enrollID, ticket string, expiresAtUnixMs int64) error
 
 // EnrollFailed takes the problem code of a failed enrollment. A node key that
 // another device holds rotates the key; a device limit, a disabled capability or a
-// session that cannot enroll holds advice regular; any other code leaves the enroll
-// action pending, for the app to try again.
+// session that cannot enroll holds advice regular until the next capability
+// document, and an expired session says so; any other code, or none, retires the
+// request and the bundle asks again after a back-off. ErrStale if the request was
+// superseded.
 func (c *Client) EnrollFailed(enrollID, code string) error {
 	switch code {
 	case "direct_node_key_conflict":
@@ -179,21 +225,10 @@ func (c *Client) EnrollFailed(enrollID, code string) error {
 		return coded(c.core.RefuseCredential(enrollID, "device_limit"))
 	case "capability_disabled", "permission_denied":
 		return coded(c.core.RefuseCredential(enrollID, "capability_unavailable"))
+	case "session_expired":
+		return coded(c.core.RefuseCredential(enrollID, "session_expired"))
 	}
-	if !c.pendingEnroll(enrollID) {
-		return errStale
-	}
-	return nil
-}
-
-// pendingEnroll reports whether an enroll action with enrollID is pending.
-func (c *Client) pendingEnroll(enrollID string) bool {
-	for _, a := range c.core.Status().Actions {
-		if a.Kind == device.ActionCredential && a.RequestID == enrollID {
-			return true
-		}
-	}
-	return false
+	return coded(c.core.DeferCredential(enrollID))
 }
 
 // NoteIntent takes "detail" or "play". Any other kind is ignored.
@@ -206,32 +241,33 @@ func (c *Client) NoteIntent(kind string) {
 	}
 }
 
-// MediaTransport returns "direct" or "regular" for a start body. On an
-// automatic device it returns at once. On a direct_only device it waits up to
-// the readiness budget for a two-sided path. Call it off the main thread.
-func (c *Client) MediaTransport() string {
-	if c.core.Advise(context.Background()).Direct {
-		return "direct"
+// MediaTransport returns TransportAdvice JSON for a start body: the transport
+// ("direct" or "regular"), the reason a device that is not Direct is not, and stop,
+// which is true when a direct_only device found neither a Direct path nor a Local
+// route and must not start or replan. On an automatic device it returns at once. On a
+// direct_only device it waits for enrollment and a two-sided path, up to the strict
+// start budget. callID names the call for Cancel; it returns cancelled when a Cancel
+// ends the wait, and closed after Close. Call it off the main thread.
+func (c *Client) MediaTransport(callID int64) (string, error) {
+	if c.closed.Load() {
+		return "", errClosed
 	}
-	return "regular"
-}
-
-// OpenPlan takes playback_plan JSON and returns PlanRoute JSON. A Direct plan comes
-// back with loopback media URLs and executor "gateway"; a regular plan comes back
-// as it came in, with executor "app" and the HTTP/1.1 advice of the moment. A plan
-// that replaces another of the same session closes the earlier one.
-func (c *Client) OpenPlan(plan string) (string, error) {
-	opened, err := wireplan.Open(c.core, c.base, []byte(plan))
+	ctx, end, err := c.calls.begin(callID)
 	if err != nil {
-		return "", coded(err)
+		return "", err
 	}
-	out := planRoute{Plan: opened.Plan, Executor: opened.Executor}
-	// A direct_only device never plays a regular plan outside Local, and its advice
-	// would wait for readiness, so it is read only on an automatic device.
-	if opened.Executor == wireplan.ExecutorApp && !c.strict.Load() {
-		out.RequireHTTP11 = c.core.Advise(context.Background()).RequireHTTP11
+	defer end()
+	adv := c.core.Advise(ctx)
+	switch {
+	case c.closed.Load():
+		return "", errClosed
+	case ctx.Err() != nil:
+		return "", errCancelled
 	}
-	c.supersede(opened)
+	out := transportAdvice{MediaTransport: "regular", Reason: rename(adviceReasons, adv.Reason), Stop: adv.Stop}
+	if adv.Direct {
+		out.MediaTransport = "direct"
+	}
 	b, err := json.Marshal(out)
 	if err != nil {
 		return "", errInternal
@@ -239,49 +275,58 @@ func (c *Client) OpenPlan(plan string) (string, error) {
 	return string(b), nil
 }
 
-// supersede records opened as its session's plan and closes the plan it replaces.
-func (c *Client) supersede(opened wireplan.Opened) {
-	c.mu.Lock()
-	prev, had := c.plans[opened.SessionID]
-	c.plans[opened.SessionID] = opened.PlanID
-	c.mu.Unlock()
-	if had && prev != opened.PlanID {
-		c.core.CloseRoute(prev)
-	}
-}
-
-// ClosePlan ends one plan.
-func (c *Client) ClosePlan(planID string) {
-	c.mu.Lock()
-	for session, id := range c.plans {
-		if id == planID {
-			delete(c.plans, session)
-		}
-	}
-	c.mu.Unlock()
-	c.core.CloseRoute(planID)
-}
+// Cancel ends the call that holds callID: a waiting call returns cancelled. A Cancel
+// that arrives before its call starts makes that call return cancelled as soon as it
+// starts, and is forgotten after half a minute.
+func (c *Client) Cancel(callID int64) { c.calls.cancel(callID) }
 
 // OpenProbe waits for readiness and returns ProbeRoute JSON. The URL serves one GET
 // of the speed-test route with exactly the size and media_transport=direct, and
 // stops working when that GET ends or 10 s after the call. When no direct path is
-// ready within the budget it returns not_ready, never a regular reading.
-func (c *Client) OpenProbe(sizeBytes int64) (string, error) {
+// ready within the budget it returns not_ready, never a regular reading. callID names
+// the call for Cancel, which ends the wait with cancelled. authorization is
+// MediaAuthorization JSON: the gateway sends its bearer and the device ID on the probe's
+// one request, and no stream headers.
+func (c *Client) OpenProbe(callID int64, sizeBytes int64, authorization string) (string, error) {
+	if c.closed.Load() {
+		return "", errClosed
+	}
 	if sizeBytes < 1 {
 		return "", invalid("the probe size is positive")
 	}
+	auth, err := parseAuthorization(authorization)
+	if err != nil {
+		return "", err
+	}
+	ctx, end, err := c.calls.begin(callID)
+	if err != nil {
+		return "", err
+	}
+	defer end()
 	c.mu.Lock()
 	c.probes++
 	id := "probe-" + strconv.Itoa(c.probes)
 	c.mu.Unlock()
-	urls, err := c.core.OpenRoute(device.Route{ID: id, Wait: true, Resources: []device.Resource{{
+	st, err := c.core.StageRoute(ctx, device.Route{ID: id, Wait: true, Headers: c.routeHeaders(auth), Resources: []device.Resource{{
 		Path: probePath, RawQuery: "size=" + strconv.FormatInt(sizeBytes, 10) + "&media_transport=direct", Query: device.QueryExact, OneShot: true,
 	}}})
 	if err != nil {
 		return "", coded(err)
 	}
+	urls := st.URLs()
 	if len(urls) != 1 {
+		st.Discard()
 		return "", errInternal
+	}
+	// A Cancel that came while the stage was made ends the probe before its URL serves,
+	// as StagePlan does before it registers a stage.
+	if ctx.Err() != nil {
+		st.Discard()
+		return "", errCancelled
+	}
+	if err := st.Activate(); err != nil {
+		st.Discard()
+		return "", coded(err)
 	}
 	b, err := json.Marshal(probeRoute{URL: urls[0]})
 	if err != nil {
@@ -298,6 +343,11 @@ func (c *Client) RecordReading(reading string) error {
 	}
 	return coded(c.core.RecordReading(r))
 }
+
+// SampleFailed says the app could not take the regular sample that a regular_sample
+// action asked for. The action is retired, the route is not sampled again and no
+// reading is written. ErrStale if the sample is gone.
+func (c *Client) SampleFailed(sampleID string) error { return coded(c.core.FailSample(sampleID)) }
 
 // SpeedComparison returns Comparison JSON.
 func (c *Client) SpeedComparison() string { return string(encodeComparison(c.core.Comparison())) }
@@ -338,8 +388,24 @@ func (c *Client) WaitChange(timeoutMs int64) (int64, error) {
 	return gen, coded(err)
 }
 
-// Close ends the client.
-func (c *Client) Close() error { return coded(c.core.Close()) }
+// Close ends the client. It drops every staged plan and forgets every open.
+func (c *Client) Close() error {
+	c.closed.Store(true)
+	c.mu.Lock()
+	var stages []*planOpen
+	for _, o := range c.staged {
+		stages = append(stages, o)
+	}
+	clear(c.staged)
+	clear(c.live)
+	clear(c.sessions)
+	clear(c.failed)
+	c.mu.Unlock()
+	for _, o := range stages {
+		o.staged.Discard()
+	}
+	return coded(c.core.Close())
+}
 
 // NodeKey returns the node private key the client holds now, for the
 // shim's secure store only. It never appears in an action, a log or a

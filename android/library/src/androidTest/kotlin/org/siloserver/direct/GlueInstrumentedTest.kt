@@ -10,6 +10,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.github.darthshadow.shunpike.device.NodeKeyStore
 import io.github.darthshadow.shunpike.device.NodeKeyStoreException
 import io.github.darthshadow.shunpike.device.PlatformObserver
+import org.json.JSONException
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Before
@@ -29,6 +30,7 @@ import java.security.MessageDigest
 import java.security.UnrecoverableKeyException
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.coroutines.cancellation.CancellationException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import kotlin.concurrent.thread
@@ -231,7 +233,7 @@ class PlatformObserverInstrumentedTest {
         val first = states.first()
         assertTrue(first.getLong("route_epoch") >= 1)
         assertTrue(first.getBoolean("foreground"))
-        assertFalse(first.getBoolean("background_media"))
+        assertFalse("the platform state names a background claim, which each client holds now: $first", first.has("background_media"))
         assertTrue("no interfaces in $first", first.getJSONArray("interfaces").length() > 0)
     }
 
@@ -355,11 +357,11 @@ class ClientConstructionInstrumentedTest {
     @Test
     fun aFirstKeySaveThatFailsClosesTheGoClient() {
         var started: silodirect.Client? = null
-        val control = SiloDirectClient(context, "https://media.example.test", "test-device", "$name-control", false) { config -> Silodirect.new_(config).also { started = it } }
+        val control = runBlocking { SiloDirectClient.create(context, "https://media.example.test", "test-device", "$name-control", false) { config -> Silodirect.new_(config).also { started = it } } }
         try {
             assertTrue("the control: a constructed client is not open", isOpen(started!!))
         } finally {
-            control.close()
+            runBlocking { control.close() }
             File(dir, "shunpike-node-key-${sha256Hex("$name-control")}.bin").delete()
             runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("shunpike-node-key.${sha256Hex("$name-control")}") }
         }
@@ -367,7 +369,7 @@ class ClientConstructionInstrumentedTest {
         started = null
         assertTrue("the app's no-backup folder cannot be made read-only here", dir.setWritable(false))
         try {
-            SiloDirectClient(context, "https://media.example.test", "test-device", name, false) { config -> Silodirect.new_(config).also { started = it } }
+            runBlocking { SiloDirectClient.create(context, "https://media.example.test", "test-device", name, false) { config -> Silodirect.new_(config).also { started = it } } }
             fail("the constructor returned although the key could not be saved")
         } catch (expected: SiloDirectException) {
             assertEquals(ErrorCode.INTERNAL, expected.code)
@@ -380,7 +382,8 @@ class ClientConstructionInstrumentedTest {
 }
 
 class LatestStatusInstrumentedTest {
-    private fun status(generation: Long) = Status(generation, "off", "regular", "regular", "", emptyList(), false, emptyList())
+    private fun status(generation: Long) =
+        Status(generation, EngineState.OFF, PathLabel.REGULAR, MediaTransport.REGULAR, AdviceReason.EMPTY, emptyList(), false, emptyList())
 
     // The wait thread and status() read the Go status and then publish it; when the older read publishes last it must not win.
     @Test
@@ -391,5 +394,153 @@ class LatestStatusInstrumentedTest {
         assertEquals(5L, runBlocking { latest.statuses.first() }.generation)
         latest.publish(status(6))
         assertEquals(6L, runBlocking { latest.statuses.first() }.generation)
+    }
+}
+
+class ErrorMappingInstrumentedTest {
+    private val url = "https://media.example.test/stream?st=SECRET"
+
+    // gomobile gives a Go error as an Exception whose message is the error's text.
+    private fun native(text: String): Exception = Exception(text).asDirect()
+
+    private fun direct(text: String) = native(text) as SiloDirectException
+
+    @Test
+    fun aKnownCodeKeepsItsDetail() {
+        val e = direct("""{"code":"invalid_argument","detail":"the base URL is an http or https URL"}""")
+        assertEquals(ErrorCode.INVALID_ARGUMENT, e.code)
+        assertEquals("the base URL is an http or https URL", e.detail)
+        val bare = direct("""{"code":"closed"}""")
+        assertEquals(ErrorCode.CLOSED, bare.code)
+        assertNull(bare.detail)
+    }
+
+    @Test
+    fun anUnknownCodeKeepsTheCodeAndDropsTheDetail() {
+        val e = direct("""{"code":"ticket_rejected","detail":"GET $url failed"}""")
+        assertEquals(ErrorCode("ticket_rejected"), e.code)
+        assertNull(e.detail)
+        assertFalse("the message names the URL: ${e.message}", e.message.orEmpty().contains("SECRET"))
+    }
+
+    @Test
+    fun textThatIsNotTheErrorJsonIsInternalWithNoDetailAndNoCause() {
+        val texts = listOf(
+            "closed", "invalid_argument: $url", "{", "[]", """{"detail":"$url"}""", """{"code":"Has Space","detail":"$url"}""",
+            """{"code":"","detail":"$url"}""", """{"code":"${"a".repeat(65)}","detail":"$url"}""", """{"code":7,"detail":"$url"}""",
+        )
+        for (text in texts) {
+            val e = direct(text)
+            assertEquals("$text became ${e.code}", ErrorCode.INTERNAL, e.code)
+            assertNull(text, e.detail)
+            assertNull("$text kept a cause", e.cause)
+        }
+        assertEquals(ErrorCode.INTERNAL, (Exception(null as String?).asDirect() as SiloDirectException).code)
+    }
+
+    // A JSONException's message can quote the text it failed on, which can be a URL. It is never kept as a detail or a cause.
+    @Test
+    fun aJsonExceptionIsInternalWithNoDetailAndNoCause() {
+        val failures = listOf(
+            JSONException("Value $url of type java.lang.String cannot be converted to JSONObject").asDirect(),
+            runCatching { parseStatus(url) }.exceptionOrNull()!!,
+            runCatching { parsePlanRoute(url) }.exceptionOrNull()!!,
+            runCatching { parseComparison(url) }.exceptionOrNull()!!,
+            runCatching { parseProbeRoute(url) }.exceptionOrNull()!!,
+        )
+        for (failure in failures) {
+            val e = failure as SiloDirectException
+            assertEquals(ErrorCode.INTERNAL, e.code)
+            assertNull(e.detail)
+            assertNull(e.cause)
+            assertFalse("the trace names the URL: ${e.stackTraceToString()}", e.stackTraceToString().contains("SECRET"))
+        }
+    }
+
+    @Test
+    fun aCancelledNativeErrorIsACancellationException() {
+        assertTrue(native("""{"code":"cancelled"}""") is CancellationException)
+    }
+}
+
+class ContractDecodingInstrumentedTest {
+    @Test
+    fun aStatusWithAValueTheLibraryHasNoNameForStillParses() {
+        val status = parseStatus(
+            """{"generation":3,"engine":"active","path":"quantum","advice":"regular","advice_reason":"ticket_rejected",""" +
+                """"facts":["udp_slow","mystery"],"low_power":false,"actions":[]}""",
+        )
+        assertEquals(EngineState.ACTIVE, status.engine)
+        assertEquals(PathLabel("quantum"), status.path)
+        assertEquals(MediaTransport.REGULAR, status.advice)
+        assertEquals(AdviceReason("ticket_rejected"), status.adviceReason)
+        assertEquals(listOf(Fact.UDP_SLOW, Fact("mystery")), status.facts)
+    }
+
+    @Test
+    fun aStatusWhoseAdviceIsNotAMediaTransportIsInternal() {
+        val failure = runCatching {
+            parseStatus("""{"generation":3,"engine":"active","path":"direct","advice":"sideways","advice_reason":"","facts":[],"low_power":false,"actions":[]}""")
+        }.exceptionOrNull()
+        assertEquals(ErrorCode.INTERNAL, (failure as SiloDirectException).code)
+    }
+
+    @Test
+    fun eachActionCarriesTheFieldsTheContractNames() {
+        val actions = parseStatus(
+            """{"generation":4,"engine":"active","path":"direct","advice":"direct","advice_reason":"","facts":[],"low_power":false,"actions":[""" +
+                """{"id":"a1","generation":4,"type":"enroll","enroll_id":"e1","reason":"key_rotated","node_key":"nodekey:aa","connection_path":"direct_only"},""" +
+                """{"id":"a2","generation":4,"type":"refresh_capability","operation":"register","status":401},""" +
+                """{"id":"a3","generation":4,"type":"replan","plan_id":"p1","media_transport":"regular","require_http11":true,"reason":"udp_slow"},""" +
+                """{"id":"a4","generation":4,"type":"stop_direct_only","plan_id":"p2","reason":"path_lost"},""" +
+                """{"id":"a5","generation":4,"type":"regular_sample","sample_id":"s1","plan_id":"p3","max_bytes":65536,"max_ms":2000,"require_http11":false},""" +
+                """{"id":"a6","generation":4,"type":"reopen_plans","plan_ids":["p1","p2"]},""" +
+                """{"id":"a7","generation":4,"type":"teleport","beam":"x"}]}""",
+        ).actions
+        assertEquals(
+            listOf(
+                Action.Enroll("a1", 4, "e1", "key_rotated", "nodekey:aa", ConnectionPath.DIRECT_ONLY),
+                Action.RefreshCapability("a2", 4, "register", 401),
+                Action.Replan("a3", 4, "p1", MediaTransport.REGULAR, true, FailureReason.UDP_SLOW),
+                Action.StopDirectOnly("a4", 4, "p2", FailureReason("path_lost")),
+                Action.RegularSample("a5", 4, "s1", "p3", 65536, 2000, false),
+                Action.ReopenPlans("a6", 4, listOf("p1", "p2")),
+                Action.Unknown("a7", 4, "teleport"),
+            ),
+            actions,
+        )
+    }
+
+    @Test
+    fun aReplanWithAnUnknownTransportIsInternal() {
+        val failure = runCatching {
+            parseStatus(
+                """{"generation":1,"engine":"active","path":"direct","advice":"direct","advice_reason":"","facts":[],"low_power":false,""" +
+                    """"actions":[{"id":"a","generation":1,"type":"replan","plan_id":"p","media_transport":"sideways","require_http11":false,"reason":"x"}]}""",
+            )
+        }.exceptionOrNull()
+        assertEquals(ErrorCode.INTERNAL, (failure as SiloDirectException).code)
+    }
+
+    @Test
+    fun aRouteWhoseExecutorOrTransportIsNotInTheSetIsInternal() {
+        fun route(executor: String, transport: String) =
+            """{"plan":{},"plan_id":"p","executor":"$executor","media_transport":"$transport","require_http11":false,"handle":"1:p"}"""
+        assertEquals(PlanRoute.Executor.GATEWAY, parsePlanRoute(route("gateway", "direct")).executor)
+        assertEquals(PlanRoute.Executor.APP, parsePlanRoute(route("app", "regular")).executor)
+        for (bad in listOf(route("robot", "direct"), route("gateway", "sideways"), route("", "regular"))) {
+            val failure = runCatching { parsePlanRoute(bad) }.exceptionOrNull()
+            assertEquals(bad, ErrorCode.INTERNAL, (failure as SiloDirectException).code)
+        }
+    }
+
+    @Test
+    fun aReadingTakesAndKeepsItsEnums() {
+        val reading = Reading(Reading.Transport.REGULAR, 1000, 2000, 3, 4, 1, Reading.Source.SAMPLE, Reading.HttpProtocol.H2, false, "s1")
+        val json = JSONObject(reading.toJson())
+        assertEquals("regular", json.getString("class"))
+        assertEquals("sample", json.getString("source"))
+        assertEquals("h2", json.getString("protocol"))
+        assertEquals(reading, Reading.from(json))
     }
 }

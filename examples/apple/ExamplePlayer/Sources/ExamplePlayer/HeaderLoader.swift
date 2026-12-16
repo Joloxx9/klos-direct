@@ -16,8 +16,9 @@ import UniformTypeIdentifiers
 final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     private static let scheme = "silo-media"
     private let headers: [String: String]
-    // The scheme the asset's URL had: http for a gateway plan's loopback URL, https for the server's own origin. The URL the loader
-    // is asked for carries the custom scheme and gets this one back. Set once, before the delegate is installed.
+    // The scheme the asset's URL had: https for the server's own origin, which only a regular plan names (a gateway plan's media
+    // needs no loader: the gateway sends the credentials). The URL the loader is asked for carries the custom scheme and gets this
+    // one back. Set once, before the delegate is installed.
     private var realScheme = "http"
     private let session = URLSession(configuration: .ephemeral)
     let queue = DispatchQueue(label: "org.siloserver.example.header-loader")

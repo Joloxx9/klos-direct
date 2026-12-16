@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
@@ -209,7 +210,42 @@ func (a *api) hls(name string) http.HandlerFunc {
 
 // stream serves the media file with range support, so any player can start and seek.
 func (a *api) stream(w http.ResponseWriter, r *http.Request) {
+	if a.lab != nil {
+		if kbps := a.lab.mediaKbps.Load(); kbps > 0 {
+			w = &slowWriter{ResponseWriter: w, ctx: r.Context(), bytesPerSecond: kbps * 125}
+		}
+	}
 	http.ServeContent(w, r, "sample.mp4", time.Time{}, bytes.NewReader(sample))
+}
+
+// slowWriter writes its body at a set rate, one kilobyte at a time, and stops when the request ends.
+type slowWriter struct {
+	http.ResponseWriter
+	ctx            context.Context
+	bytesPerSecond int64
+}
+
+func (s *slowWriter) Write(p []byte) (int, error) {
+	const chunk = 1024
+	written := 0
+	for len(p) > 0 {
+		n := min(len(p), chunk)
+		select {
+		case <-s.ctx.Done():
+			return written, s.ctx.Err()
+		case <-time.After(time.Duration(n) * time.Second / time.Duration(s.bytesPerSecond)):
+		}
+		m, err := s.ResponseWriter.Write(p[:n])
+		written += m
+		if err != nil {
+			return written, err
+		}
+		if flusher, ok := s.ResponseWriter.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		p = p[n:]
+	}
+	return written, nil
 }
 
 func newSession() string {

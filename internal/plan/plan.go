@@ -1,22 +1,27 @@
-// Package plan turns a Silo V3 playback plan into a route of the device core.
+// Package plan turns a Silo V3 playback plan into a staged route of the device core.
 //
 // Silo knowledge lives here and nowhere in the core: which plan fields carry media
 // URLs, which gateway rule each URL kind gets, and when a plan cannot run on the
-// direct path. A Direct plan's media URLs are rewritten to the loopback URLs the
-// core returns; a regular plan passes through unchanged after the core records its
-// need.
+// direct path. A Direct plan's media URLs are rewritten to the loopback URLs of the
+// core's stage; a regular plan passes through unchanged. Open stages the route and
+// leaves it to the caller to activate it.
 package plan
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"path"
 	"reflect"
 	"strings"
 
 	"github.com/darthShadow/shunpike/device"
+
+	"github.com/Silo-Server/silo-direct/internal/mediaauth"
 )
 
 // Executors say who plays the plan the caller gets back.
@@ -28,19 +33,51 @@ const (
 	ExecutorApp = "app"
 )
 
-// Core is the part of the device core that Open uses.
-type Core interface {
-	OpenRoute(device.Route) ([]string, error)
-	Abandon(id, reason string)
+// Staged is a route the core has staged and not made live. *device.Staged is one.
+type Staged interface {
+	Ref() device.RouteRef
+	URLs() []string
+	Activate() error
+	Discard()
 }
 
-// Opened is a plan that Open accepted.
+// Headers are the request headers a Direct plan's route sends upstream. They never
+// enter the plan Open returns.
+type Headers struct {
+	// Route goes on every request of the route: the bearer and the device ID.
+	Route http.Header
+	// Stream, when StreamSet, replaces the plan's own stream.headers on the stream
+	// resources; otherwise the plan's own apply. Either way they win over Route there.
+	Stream    http.Header
+	StreamSet bool
+}
+
+// Core is the part of the device core that Open uses.
+type Core interface {
+	StageRoute(ctx context.Context, r device.Route) (Staged, error)
+	FailOpen(id, reason string) device.RouteRef
+}
+
+// Opened is what Open learned from a plan. After an error it still names the plan,
+// its session and, when the core raised a failure action for the open, that open.
 type Opened struct {
 	PlanID    string
 	SessionID string
 	Executor  string
+	// MediaTransport is the plan's transport: "regular" or "direct".
+	MediaTransport string
 	// Plan is the plan JSON the app plays: rewritten for the gateway, else the input.
 	Plan json.RawMessage
+	// Staged is the route to activate. Nil after an error.
+	Staged Staged
+	// Resources is how many resources the staged route serves, and StreamResources how
+	// many of them, the first ones, carry the stream's request headers: one for a
+	// progressive stream, two for an HLS master and its segment directory.
+	Resources       int
+	StreamResources int
+	// Failed is the open whose fallback or stop action the core raised because the plan
+	// could not run directly; the zero ref when none was raised.
+	Failed device.RouteRef
 }
 
 // subtitleExtra are the query parameters a subtitle request may add to the
@@ -50,11 +87,15 @@ var subtitleExtra = []string{"windowed", "position", "duration"}
 // paced are the deliveries the server paces itself, so the slow-UDP rule skips them.
 var paced = map[string]bool{"server_transcode_hls": true, "server_remux_hls": true, "server_remux_progressive": true}
 
-// Open parses raw, the playback_plan object as the server sent it, and opens its
+// Open parses raw, the playback_plan object as the server sent it, and stages its
 // route. base is the saved base URL. A Direct plan that cannot run on the gateway
-// is abandoned in the core and returns device.ErrNotRunnable; input that is not a
-// V3 plan returns device.ErrInvalid. No error text holds a URL or a query.
-func Open(c Core, base *url.URL, raw []byte) (Opened, error) {
+// raises its failure action in the core and returns device.ErrNotRunnable; input
+// that is not a V3 plan returns device.ErrInvalid. A Direct plan whose media URL
+// carries a signed credential (an st or token query) or whose own stream.headers the
+// bundle cannot send is not runnable. The plan Open returns has stream.headers
+// emptied: the headers travel in the route. No error text holds a URL, a query or a
+// header value. The caller activates the staged route, or discards it.
+func Open(ctx context.Context, c Core, base *url.URL, raw []byte, hdr Headers) (Opened, error) {
 	m, err := decode(raw)
 	if err != nil {
 		return Opened{}, err
@@ -67,11 +108,15 @@ func Open(c Core, base *url.URL, raw []byte) (Opened, error) {
 	out := Opened{PlanID: planID, SessionID: sessionID}
 	switch str(m, "media_transport") {
 	case "direct":
+		out.MediaTransport = "direct"
 	case "", "regular":
-		if _, err := c.OpenRoute(device.Route{ID: planID, NeedKbps: need, Regular: true}); err != nil {
-			return Opened{}, err
+		out.MediaTransport = "regular"
+		st, err := c.StageRoute(ctx, device.Route{ID: planID, NeedKbps: need, Regular: true})
+		if err != nil {
+			out.Failed = failedOpen(err)
+			return out, err
 		}
-		out.Executor, out.Plan = ExecutorApp, bytes.Clone(raw)
+		out.Executor, out.Plan, out.Staged = ExecutorApp, bytes.Clone(raw), st
 		return out, nil
 	default:
 		return Opened{}, invalid("the plan's media_transport is not regular or direct")
@@ -79,27 +124,55 @@ func Open(c Core, base *url.URL, raw []byte) (Opened, error) {
 
 	proj, err := project(m, base)
 	if err != nil {
-		c.Abandon(planID, "no_path")
-		return Opened{}, err
+		out.Failed = c.FailOpen(planID, "no_path")
+		return out, err
 	}
-	urls, err := c.OpenRoute(device.Route{ID: planID, NeedKbps: need, Paced: paced[str(m, "delivery")], Resources: proj.resources})
+	streamHeaders := proj.streamHeaders
+	if hdr.StreamSet {
+		streamHeaders = hdr.Stream
+	}
+	if len(streamHeaders) > 0 {
+		for i := 0; i < proj.streamResources; i++ {
+			proj.resources[i].Headers = streamHeaders.Clone()
+		}
+	}
+	st, err := c.StageRoute(ctx, device.Route{ID: planID, NeedKbps: need, Paced: paced[str(m, "delivery")], Resources: proj.resources, Headers: hdr.Route.Clone()})
 	if err != nil {
-		return Opened{}, err
+		out.Failed = failedOpen(err)
+		return out, err
 	}
+	// reject ends a stage the plan cannot use and raises the plan's failure action.
+	reject := func(err error) (Opened, error) {
+		st.Discard()
+		out.Failed = c.FailOpen(planID, "no_path")
+		return out, err
+	}
+	urls := st.URLs()
 	if len(urls) != len(proj.resources) {
-		c.Abandon(planID, "no_path")
-		return Opened{}, unrunnable("the core returned a different number of URLs than resources")
+		return reject(unrunnable("the core returned a different number of URLs than resources"))
 	}
 	for _, s := range proj.slots {
 		s.obj[s.key] = urls[s.resource] + s.query
 	}
+	if _, ok := obj(m, "stream")["headers"]; ok {
+		obj(m, "stream")["headers"] = map[string]any{}
+	}
 	b, err := marshal(m)
 	if err != nil {
-		c.Abandon(planID, "no_path")
-		return Opened{}, invalid("the rewritten plan does not encode")
+		return reject(invalid("the rewritten plan does not encode"))
 	}
-	out.Executor, out.Plan = ExecutorGateway, b
+	out.Executor, out.Plan, out.Staged = ExecutorGateway, b, st
+	out.Resources, out.StreamResources = len(proj.resources), proj.streamResources
 	return out, nil
+}
+
+// failedOpen returns the open that err says the core raised a failure action for.
+func failedOpen(err error) device.RouteRef {
+	var oe *device.OpenError
+	if errors.As(err, &oe) {
+		return oe.Ref
+	}
+	return device.RouteRef{}
 }
 
 // decode reads raw as one JSON object, keeping numbers as written.
@@ -164,6 +237,10 @@ type slot struct {
 type projection struct {
 	resources []device.Resource
 	slots     []slot
+	// streamResources is how many of the first resources serve the stream, and
+	// streamHeaders is the plan's own stream.headers, checked.
+	streamResources int
+	streamHeaders   http.Header
 }
 
 func (p *projection) add(o map[string]any, key string, r device.Resource, query string) {
@@ -195,6 +272,11 @@ func project(m map[string]any, base *url.URL) (projection, error) {
 	if err != nil {
 		return p, err
 	}
+	own, err := ownStreamHeaders(stream)
+	if err != nil {
+		return p, err
+	}
+	p.streamHeaders = own
 	query := ""
 	if l.query != "" {
 		query = "?" + l.query
@@ -202,9 +284,11 @@ func project(m map[string]any, base *url.URL) (projection, error) {
 	switch {
 	case isProgressive(l.path):
 		p.add(stream, "url", device.Resource{Path: l.path, Query: device.QueryAny}, query)
+		p.streamResources = 1
 	case isHLSMaster(l.path):
 		p.add(stream, "url", device.Resource{Path: l.path, Query: device.QueryAny}, query)
 		p.resources = append(p.resources, device.Resource{Path: segmentDir(l.path), Child: true, Query: device.QueryAny})
+		p.streamResources = 2
 	default:
 		return p, unrunnable("the stream URL is not a progressive or HLS media route")
 	}
@@ -235,6 +319,39 @@ func project(m map[string]any, base *url.URL) (projection, error) {
 		return p, unrunnable("the plan holds a media URL in the field " + hit + ", which the wrapper does not carry")
 	}
 	return p, nil
+}
+
+// ErrStreamHeaders refuses a Direct plan whose own stream.headers the bundle cannot send.
+// It is a device.ErrNotRunnable whose text names the field and holds no header name or
+// value, so the facade can hand the text to the app.
+var ErrStreamHeaders = unrunnable("the plan's stream.headers cannot be sent")
+
+// ownStreamHeaders reads the plan's stream.headers, an object of strings, and checks
+// that the bundle can send them. A plan with none has an empty set. Every refusal is
+// ErrStreamHeaders: which header failed is the plan's business, and naming it could
+// repeat a value.
+func ownStreamHeaders(stream map[string]any) (http.Header, error) {
+	raw, ok := stream["headers"]
+	if !ok || raw == nil {
+		return http.Header{}, nil
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil, ErrStreamHeaders
+	}
+	strs := make(map[string]string, len(m))
+	for k, v := range m {
+		s, ok := v.(string)
+		if !ok {
+			return nil, ErrStreamHeaders
+		}
+		strs[k] = s
+	}
+	h, err := mediaauth.StreamHeaders(strs)
+	if err != nil {
+		return nil, ErrStreamHeaders
+	}
+	return h, nil
 }
 
 // subtitle adds the resource of a sidecar subtitle URL held in o[key]; an absent
@@ -300,6 +417,11 @@ func (b base) logical(raw string) (logicalURL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil || u.Fragment != "" || u.Opaque != "" || u.RawPath != "" {
 		return logicalURL{}, unrunnable("a media URL is not a plain URL")
+	}
+	// A signed st or a token query works off the device until it expires, and the
+	// loopback URL would carry it: a Direct plan never holds one. The text names no value.
+	if q := u.Query(); q.Has("st") || q.Has("token") {
+		return logicalURL{}, unrunnable("a media URL carries a signed credential")
 	}
 	p := u.Path
 	switch {

@@ -15,4 +15,8 @@
             <certificates src="@raw/mock_ca" />
         </trust-anchors>
     </domain-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <!-- The gateway's loopback URLs, which the play check reads as a player does. -->
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
 </network-security-config>

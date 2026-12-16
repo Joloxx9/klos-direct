@@ -63,7 +63,7 @@ final class Integration {
     private func walk() async throws {
         // 1. Create one client per server and account. The storage key names both and holds no secret: the node key is
         //    stored under it, so the same name finds the same key on the next launch.
-        let client = try SiloDirectClient(baseURL: config.baseURL, deviceID: "example-device", storageKey: "\(config.baseURL.absoluteString)|example-account")
+        let client = try await SiloDirectClient(baseURL: config.baseURL, deviceID: "example-device", storageKey: "\(config.baseURL.absoluteString)|example-account")
         do {
             try await playOnce(client)
             try await playHLS(client)
@@ -94,21 +94,24 @@ final class Integration {
         //    and never waits, so the example gives the engine a few seconds to find the direct path first, as the time
         //    between a detail screen and a Play tap does in an app.
         await waitForDirectAdvice(client, seconds: 20)
-        let transport = await client.mediaTransport()
+        let advice = try await client.mediaTransport()
+        // A direct-only device that found no path must not start: a real app tells the user and offers the switch to Automatic.
+        guard !advice.stop else { throw ServerProblem(code: "direct_only_stop") }
+        let transport = advice.mediaTransport
         result.transport = transport.rawValue
 
         // 6. Start playback with that transport and open the plan the server answers with.
         let start = try await post("/api/v2/playback/start", ["item_id": config.itemID, "media_transport": transport.rawValue])
         let plan = try planObject(from: start)
-        let openedPlanID = try planID(in: plan)
-        let route = try await client.openPlan(plan)
+        let route = try await client.openPlan(plan, authorization: MediaAuthorization(bearer: config.token))
         result.executor = route.executor.rawValue
         let stream = try streamInfo(in: route.plan)
         result.streamIsLoopback = stream.url.host == "127.0.0.1"
         result.streamProtocol = stream.protocol
 
-        // 7. Play. A `gateway` plan's URLs are loopback URLs and carry no credential: attach the app's own headers to
-        //    every media request, as the server expects them. The gateway forwards them to the server unchanged.
+        // 7. Play. A `gateway` plan's URLs are loopback URLs and carry no credential, and the player attaches none: the gateway
+        //    sends the media authorization given to `openPlan` on every media request of the route. A regular plan (executor
+        //    `app`) is the app's own request, so the app signs it as it signs the rest of its API calls.
         let player = try play(stream.url, executor: route.executor)
         self.player = player
         result.externalPlaybackAllowed = player.allowsExternalPlayback
@@ -122,7 +125,7 @@ final class Integration {
         try await actOnActions(client)
         result.actionsSeen += try await client.status().actions.map { "\($0)" }
         player.pause()
-        await client.closePlan(openedPlanID)
+        await client.closePlan(route)
     }
 
     /// One native-HLS plan, the second kind of plan a gateway carries: the same walk (start, open, play, close), with the
@@ -132,18 +135,19 @@ final class Integration {
         // the direct path again, as the first play did. Asking at once gets the regular transport.
         await client.noteIntent(.play)
         await waitForDirectAdvice(client, seconds: 20)
-        let transport = await client.mediaTransport()
+        let advice = try await client.mediaTransport()
+        guard !advice.stop else { throw ServerProblem(code: "direct_only_stop") }
+        let transport = advice.mediaTransport
         let start = try await post("/api/v2/playback/start", ["item_id": config.itemID + "-hls", "media_transport": transport.rawValue])
         let plan = try planObject(from: start)
-        let openedPlanID = try planID(in: plan)
-        let route = try await client.openPlan(plan)
+        let route = try await client.openPlan(plan, authorization: MediaAuthorization(bearer: config.token))
         result.hlsExecutor = route.executor.rawValue
         let stream = try streamInfo(in: route.plan)
         guard stream.protocol == "hls" else { throw ServerProblem(code: "not_an_hls_plan") }
         let hls = try play(stream.url, executor: route.executor)
         result.hlsPlayedSeconds = try await waitUntilPlaying(hls)
         hls.pause()
-        await client.closePlan(openedPlanID)
+        await client.closePlan(route)
     }
 
     // MARK: Actions
@@ -153,13 +157,13 @@ final class Integration {
             let waiting = try await client.status().actions
             guard let action = waiting.first else { return }
             switch action {
-            case .enroll(_, _, let enrollID, _, let nodeKey, let connectionPath):
+            case .enroll(let enrollment):
                 // The action's `reason` is for the app's log. It never goes to the server.
                 do {
-                    let ticket = try await enroll(nodeKey: nodeKey, connectionPath: connectionPath)
-                    try await client.setTicket(enrollID: enrollID, ticket: ticket.ticket, expiresAtUnixMs: ticket.expiresAtUnixMs)
+                    let ticket = try await enroll(nodeKey: enrollment.nodeKey, connectionPath: enrollment.connectionPath.rawValue)
+                    try await client.setTicket(enrollID: enrollment.enrollID, ticket: ticket.ticket, expiresAtUnixMs: ticket.expiresAtUnixMs)
                 } catch let problem as ServerProblem {
-                    try await client.enrollFailed(enrollID: enrollID, code: problem.code)
+                    try await client.enrollFailed(enrollID: enrollment.enrollID, code: problem.code)
                     return
                 }
             case .refreshCapability:
@@ -175,7 +179,7 @@ final class Integration {
 
     private func waitForDirectAdvice(_ client: SiloDirectClient, seconds: Int) async {
         for _ in 0..<(seconds * 5) {
-            if let status = try? await client.status(), status.advice == "direct" { return }
+            if let status = try? await client.status(), status.advice == .direct { return }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
@@ -233,13 +237,6 @@ final class Integration {
         return try JSONSerialization.data(withJSONObject: plan)
     }
 
-    private func planID(in plan: Data) throws -> String {
-        guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any], let id = object["plan_id"] as? String else {
-            throw ServerProblem(code: "no_plan_id")
-        }
-        return id
-    }
-
     private func streamInfo(in plan: Data) throws -> (url: URL, protocol: String) {
         guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any], let stream = object["stream"] as? [String: Any],
               let text = stream["url"] as? String
@@ -251,15 +248,19 @@ final class Integration {
     }
 
     private func play(_ url: URL, executor: PlanRoute.Executor) throws -> AVPlayer {
-        let headers = ["Authorization": "Bearer \(config.token)", "X-Silo-Device-Id": "example-device"]
         let asset: AVURLAsset
-        if url.pathExtension == "m3u8" {
-            // HLS: AVFoundation fetches the playlists and every segment itself. A resource loader can answer a segment only with a
-            // redirect, and a redirect carries no header, so this option is the way to put the app's headers on each request.
-            // Apple does not document it as a supported key (contract v1, step 6).
+        if executor == .gateway {
+            // The gateway sends the credentials, so the player attaches nothing: the loopback URL is all it needs.
+            asset = AVURLAsset(url: url)
+        } else if url.pathExtension == "m3u8" {
+            let headers = ["Authorization": "Bearer \(config.token)", "X-Silo-Device-Id": "example-device"]
+            // A regular HLS plan: AVFoundation fetches the playlists and every segment itself. A resource loader can answer a segment
+            // only with a redirect, and a redirect carries no header, so this option is the way to put the app's headers on each
+            // request. Apple does not document it as a supported key, and a gateway plan does not need it.
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         } else {
             // Progressive: the header loader adds the headers through AVFoundation's documented resource loader (HeaderLoader.swift).
+            let headers = ["Authorization": "Bearer \(config.token)", "X-Silo-Device-Id": "example-device"]
             let loader = HeaderLoader(headers: headers)
             guard let loaded = loader.asset(for: url) else { throw ServerProblem(code: "no_stream_url") }
             loaders.append(loader)
@@ -283,7 +284,8 @@ final class Integration {
             }
         }
         for event in item.errorLog()?.events.suffix(4) ?? [] {
-            parts.append("log \(event.uri ?? "-") status \(event.errorStatusCode) \(event.errorComment ?? "")")
+            // The event's URI is a gateway URL on a Direct plan, which holds the route's token: it stays out of the log.
+            parts.append("log status \(event.errorStatusCode) \(event.errorComment ?? "")")
         }
         return parts.joined(separator: " | ")
     }

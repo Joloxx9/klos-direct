@@ -1,23 +1,32 @@
 package silodirect
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
 	"github.com/darthShadow/shunpike/device"
 
+	wireplan "github.com/Silo-Server/silo-direct/internal/plan"
 	"github.com/Silo-Server/silo-direct/internal/redact"
 )
 
-// codeError is an error that crosses a binding as its text: a code, then
-// optionally ": " and a detail. The shims map the code to their typed errors.
+// codeError is an error that crosses a binding as JSON: {"code":"<code>","detail":"<detail>"},
+// with no detail member when the detail is empty. The shims parse it into their typed errors.
 type codeError struct{ code, detail string }
 
 func (e *codeError) Error() string {
-	if e.detail == "" {
-		return e.code
-	}
-	return e.code + ": " + e.detail
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	// A struct of two strings always encodes.
+	_ = enc.Encode(struct {
+		Code   string `json:"code"`
+		Detail string `json:"detail,omitempty"`
+	}{e.code, e.detail})
+	return string(bytes.TrimRight(buf.Bytes(), "\n"))
 }
 
 // The error codes of contract v1. A detail never holds a header value, a token or a URL query.
@@ -27,6 +36,7 @@ var (
 	errNotRunnable = &codeError{code: "plan_not_runnable"}
 	errNotReady    = &codeError{code: "not_ready"}
 	errInternal    = &codeError{code: "internal"}
+	errCancelled   = &codeError{code: "cancelled"}
 )
 
 // invalid returns invalid_argument with detail, redacted. Callers pass fixed text.
@@ -45,12 +55,19 @@ func coded(err error) error {
 	switch {
 	case errors.As(err, &ce):
 		return ce
+	case errors.Is(err, context.Canceled):
+		return errCancelled
 	case errors.Is(err, device.ErrStale):
 		return errStale
 	case errors.Is(err, device.ErrClosed):
 		return errClosed
 	case errors.Is(err, device.ErrNotReady):
 		return errNotReady
+	case errors.Is(err, wireplan.ErrStreamHeaders):
+		// The one plan refusal that names its field: the plan's own stream.headers, whose
+		// text is fixed. Any other plan refusal may name a URL, so it has no detail.
+		detail, _ := strings.CutPrefix(wireplan.ErrStreamHeaders.Error(), device.ErrNotRunnable.Error()+": ")
+		return &codeError{code: "plan_not_runnable", detail: detail}
 	case errors.Is(err, device.ErrNotRunnable):
 		return errNotRunnable
 	case errors.Is(err, device.ErrInvalid):

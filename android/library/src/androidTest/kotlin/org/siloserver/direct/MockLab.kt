@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import silodirect.Silodirect
 import java.net.HttpURLConnection
@@ -63,23 +64,37 @@ internal class MockLab {
 
     fun newDevice(prefix: String) = "$prefix-" + UUID.randomUUID().toString().take(8)
 
+    /** Slows the progressive media route to [kbps] kilobits per second, below the plan's bitrate; 0 serves at full speed. */
+    fun setMediaKbps(kbps: Int) {
+        request("POST", "/mock/mode", "test", JSONObject().put("media_kbps", kbps.toString()).toString())
+    }
+
+    /** The media authorization of the mock's one account. */
+    fun authorization() = MediaAuthorization(token)
+
+    /** The server's playback plan for a start with the direct transport. */
+    fun directPlan(device: String): String {
+        val start = JSONObject(request("POST", "/api/v2/playback/start", device, JSONObject().put("item_id", info.getString("item")).put("media_transport", "direct").toString()))
+        return start.getJSONObject("playback_plan").toString()
+    }
+
     /**
      * A client that has done what an app does before the engine can register: the capability document (with the coordination
      * leg on the lab's own listener), the connection path, the intent, and the enrollment. Close it when the test ends.
      */
-    fun enrolledClient(device: String, debug: Boolean = false): SiloDirectClient {
+    fun enrolledClient(device: String, debug: Boolean = false, path: ConnectionPath = ConnectionPath.AUTOMATIC): SiloDirectClient {
         val doc = JSONObject(request("GET", "/api/v2/capabilities/direct-connections", device))
         doc.put("coordination_url", "https://10.0.2.2:$coordPort/coordination")
-        val client = SiloDirectClient(context, base, device, "$base|$device", debug) { config -> Silodirect.new_(config) }
+        val client = runBlocking { SiloDirectClient.create(context, base, device, "$base|$device", debug) { config -> Silodirect.new_(config) } }
         try {
-            client.setCapability(doc.toString())
-            client.setConnectionPath(ConnectionPath.AUTOMATIC)
+            runBlocking { client.setCapability(doc.toString()) }
+            client.setConnectionPath(path)
             client.noteIntent(Intent.PLAY)
             val enroll = waitFor("an enroll action for $device", 15) { client.status().actions.filterIsInstance<Action.Enroll>().firstOrNull() }
-            val answer = JSONObject(request("POST", "/api/v2/direct-connections/enrollment", device, JSONObject().put("node_key", enroll.nodeKey).put("connection_path", enroll.connectionPath).toString()))
+            val answer = JSONObject(request("POST", "/api/v2/direct-connections/enrollment", device, JSONObject().put("node_key", enroll.nodeKey).put("connection_path", enroll.connectionPath.wire).toString()))
             client.setTicket(enroll.enrollId, answer.getString("ticket"), System.currentTimeMillis() + 3_600_000)
         } catch (e: Throwable) {
-            client.close()
+            runBlocking { client.close() }
             throw e
         }
         return client

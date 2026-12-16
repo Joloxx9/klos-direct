@@ -194,6 +194,20 @@ type session struct {
 	profileID      string
 	attemptID      string
 	fileID         string
+	// features is the start's client_features. A replan sends it unchanged: the server
+	// pins the start's list for the attempt.
+	features []string
+}
+
+// clientFeatures returns the client_features of a start that asks for transport. The
+// driver authenticates media by header, so the server signs no media URL; a regular
+// start also lists the origins feature, which lets a regular plan name a proxy.
+func clientFeatures(transport string) []string {
+	f := []string{"playback_plan_v3", "header_authenticated_media_v1"}
+	if transport == "regular" {
+		f = append(f, "authorized_media_origins_v1")
+	}
+	return f
 }
 
 // Installation reads the installation ID the start body names.
@@ -252,11 +266,16 @@ type Decision struct {
 	PlaybackPlan json.RawMessage `json:"playback_plan"`
 }
 
-// Start posts a playback start with the given media transport.
+// Start posts a playback start with the given media transport and the session's
+// features, or the ones that transport calls for when the session has none yet.
 func (a *API) Start(ctx context.Context, s session, transport string, startS float64) (Decision, error) {
 	caps, pctx := capabilities(a.subtitles)
+	features := s.features
+	if features == nil {
+		features = clientFeatures(transport)
+	}
 	body := map[string]any{
-		"installation_id": s.installationID, "protocol_version": 3, "client_features": []string{"playback_plan_v3"}, "file_id": s.fileID,
+		"installation_id": s.installationID, "protocol_version": 3, "client_features": features, "file_id": s.fileID,
 		"profile_id": s.profileID, "playback_attempt_id": s.attemptID, "quality_preference": "auto", "allow_alternate_versions": false,
 		"subtitle_fidelity_preference": "compatible", "start_position": startS, "media_transport": transport,
 		"client_capabilities": caps, "client_playback_context": pctx,
@@ -272,7 +291,7 @@ func (a *API) Start(ctx context.Context, s session, transport string, startS flo
 func (a *API) Replan(ctx context.Context, s session, plan planInfo, transport string, positionS float64) (Decision, error) {
 	caps, pctx := capabilities(a.subtitles)
 	body := map[string]any{
-		"installation_id": s.installationID, "protocol_version": 3, "client_features": []string{"playback_plan_v3"}, "operation": "failure_recovery",
+		"installation_id": s.installationID, "protocol_version": 3, "client_features": s.features, "operation": "failure_recovery",
 		"playback_attempt_id": s.attemptID, "replan_request_id": uuid(), "failed_plan_id": plan.ID, "plan_attempt_id": plan.ID,
 		"plan_attempt_key": plan.AttemptKey, "attempted_plan_keys": []string{plan.AttemptKey}, "attempt_count": 1, "quality_preference": "auto",
 		"position_seconds": positionS, "media_transport": transport, "selected_tracks": map[string]any{},

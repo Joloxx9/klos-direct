@@ -1,6 +1,7 @@
 package org.siloserver.direct
 
 import org.json.JSONObject
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,7 +22,7 @@ class LiveTrustInstrumentedTest {
 
     @After
     fun close() {
-        clients.forEach { it.close() }
+        runBlocking { clients.forEach { it.close() } }
         lab.setMode("good", "good")
     }
 
@@ -66,8 +67,11 @@ class LiveTrustInstrumentedTest {
         val before = lab.seen().refused["signal"] ?: 0
         val device = lab.newDevice("signal-$mode")
         client(device)
-        waitFor("the client to refuse the $mode certificate on the signaling leg", 30) { lab.seen().takeIf { (it.refused["signal"] ?: 0) > before } }
-        val seen = lab.seen()
+        // The refusal count is the lab's, not the device's: a client of an earlier check can still be mid-dial when the mode changes,
+        // and its refusal raises the count. The device dials signaling only after it registered, so wait for both.
+        val seen = waitFor("$device to register and the client to refuse the $mode certificate on the signaling leg", 30) {
+            lab.seen().takeIf { device in it.registered && (it.refused["signal"] ?: 0) > before }
+        }
         assertTrue("$device did not register over the trusted coordination leg", device in seen.registered)
         assertFalse("$device opened the signaling socket over a $mode certificate", device in seen.signaled)
     }
@@ -96,7 +100,7 @@ class RebindInstrumentedTest {
 
     @After
     fun close() {
-        clients.forEach { it.close() }
+        runBlocking { clients.forEach { it.close() } }
         log.close()
     }
 
@@ -104,7 +108,6 @@ class RebindInstrumentedTest {
     private fun platform(epoch: Long, name: String, address: String) = JSONObject()
         .put("low_power", false)
         .put("foreground", true)
-        .put("background_media", false)
         .put("route_epoch", epoch)
         .put("default_route_interface", name)
         .put(
@@ -128,7 +131,7 @@ class RebindInstrumentedTest {
         val b = lab.newDevice("rebind-b")
         for (device in listOf(a, b)) {
             val client = lab.enrolledClient(device, debug = true).also { clients.add(it) }
-            waitFor("the engine of $device to be active", 30) { client.status().takeIf { it.engine == "active" } }
+            waitFor("the engine of $device to be active", 30) { client.status().takeIf { it.engine == EngineState.ACTIVE } }
         }
         val epoch = System.currentTimeMillis()
         Silodirect.setPlatform(platform(epoch, "wlan0", "192.168.50.20/24"))

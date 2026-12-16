@@ -11,8 +11,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Silo-Server/silo-direct/internal/redact"
@@ -40,14 +40,25 @@ type Facade interface {
 	SetTicket(enrollID, ticket string, expiresAtUnixMs int64) error
 	EnrollFailed(enrollID, code string) error
 	NoteIntent(kind string)
-	MediaTransport() string
-	OpenPlan(plan string) (string, error)
-	ClosePlan(planID string)
+	MediaTransport(callID int64) (string, error)
+	Cancel(callID int64)
+	StagePlan(callID int64, plan, authorization string) (string, error)
+	ActivatePlan(handle string) error
+	DiscardPlan(handle string)
+	ClosePlan(handle string)
 	RecordReading(reading string) error
+	SampleFailed(sampleID string) error
 	Status() string
 	WaitChange(timeoutMs int64) (int64, error)
 	NodeKey() []byte
 	Close() error
+}
+
+// adviceDoc is the facade's answer to MediaTransport.
+type adviceDoc struct {
+	MediaTransport string `json:"media_transport"`
+	Reason         string `json:"reason"`
+	Stop           bool   `json:"stop"`
 }
 
 type statusDoc struct {
@@ -101,8 +112,10 @@ type playRun struct {
 	playAt  time.Time
 	// banked is how many plays have put their numbers in the record.
 	banked int
-	// opened is the plan the facade has open for the play in progress, or "".
+	// opened is the handle of the plan the facade has open for the play in progress, or "".
 	opened string
+	// calls numbers the facade calls that can be cancelled.
+	calls atomic.Int64
 	// playCtx is the play in progress's context: its clock, its reader and the plans it opens end with it. stopPlay cancels it, and playWG waits
 	// for the clock and the reader. A play's context exists before its first plan opens, so an action that open queues can name it.
 	playCtx  context.Context
@@ -455,7 +468,7 @@ func (r *playRun) enroll(ctx context.Context, a actionDoc) {
 
 // replan asks the server for the regular plan that replaces a plan the core gave up on.
 func (r *playRun) replan(a actionDoc) {
-	// The core queues this action while OpenPlan is still running; wait for that open to install the plan it failed on.
+	// The core queues this action while StagePlan is still running; wait for that open to install the plan it failed on.
 	r.openMu.Lock()
 	r.openMu.Unlock() //nolint:staticcheck // the empty section is the wait
 	r.mu.Lock()
@@ -496,21 +509,30 @@ func (r *playRun) reopen(ids []string) {
 	}
 }
 
-// sample reads the bytes a regular_sample action asks for on the app's own stack and
-// gives the reading to the facade.
+// sample answers a regular_sample action: the reading when the app's own stack read the
+// bytes, else the facade's SampleFailed, which retires the action. Left unanswered, the
+// action stays pending.
 func (r *playRun) sample(ctx context.Context, a actionDoc) {
+	if !r.takeSample(ctx, a) {
+		_ = r.f.SampleFailed(a.SampleID)
+	}
+}
+
+// takeSample reads the bytes a regular_sample action asks for on the app's own stack and
+// gives the reading to the facade. It returns false when there is no reading to give.
+func (r *playRun) takeSample(ctx context.Context, a actionDoc) bool {
 	r.mu.Lock()
 	cur := r.cur
 	r.mu.Unlock()
 	u, err := resolveMedia(r.c.Request.Origin, cur.info.StreamURL)
 	if err != nil {
-		return
+		return false
 	}
 	sctx, cancel := context.WithTimeout(ctx, time.Duration(a.MaxMs)*time.Millisecond)
 	defer cancel()
 	req, err := http.NewRequestWithContext(sctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return
+		return false
 	}
 	req.Header = r.api.MediaHeaders(cur.info)
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", a.MaxBytes-1))
@@ -521,11 +543,11 @@ func (r *playRun) sample(ctx context.Context, a actionDoc) {
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return
+		return false
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
-		return // an error body is not speed
+		return false // an error body is not speed
 	}
 	n, _ := io.Copy(io.Discard, res.Body)
 	ms := max(time.Since(start).Milliseconds(), 1)
@@ -542,6 +564,7 @@ func (r *playRun) sample(ctx context.Context, a actionDoc) {
 		Protocol: proto, LowerBound: sctx.Err() != nil, SampleID: a.SampleID,
 	})
 	_ = r.f.RecordReading(string(reading))
+	return true
 }
 
 type readingJSON struct {
@@ -557,13 +580,24 @@ type readingJSON struct {
 	SampleID      string `json:"sample_id"`
 }
 
+// errorCode returns the code of a facade error, whose text is JSON ({"code":"<code>","detail":"<detail>"}); "" when the text is not.
+func errorCode(err error) string {
+	var e struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal([]byte(err.Error()), &e) != nil {
+		return ""
+	}
+	return e.Code
+}
+
 // localRoute reports whether the facade's active route is the local one.
 func (r *playRun) localRoute() bool {
 	var st statusDoc
 	return json.Unmarshal([]byte(r.f.Status()), &st) == nil && st.Path == "local"
 }
 
-// open gives a plan to the facade and makes the result the plan the player reads. pctx is the play the plan is for: when it has ended, the plan is
+// open stages a plan with the facade, activates it and makes the result the plan the player reads. pctx is the play the plan is for: when it has ended, the plan is
 // not opened and open returns errPlayEnded.
 func (r *playRun) open(pctx context.Context, plan json.RawMessage, operation string) error {
 	r.openMu.Lock()
@@ -580,47 +614,90 @@ func (r *playRun) open(pctx context.Context, plan json.RawMessage, operation str
 		r.rec.action("stop_direct_only", "regular_plan")
 		return errors.New("the plan is regular and no local route covers it on a direct_only device: stop_direct_only")
 	}
-	out, err := r.f.OpenPlan(string(plan))
+	bearer, ok := r.c.Request.Bearer()
+	if !ok {
+		return errors.New("the request carries no bearer Authorization header to give the facade")
+	}
+	auth, _ := json.Marshal(map[string]string{"bearer": bearer})
+	out, err := facadeCall(pctx, r, func(id int64) (string, error) { return r.f.StagePlan(id, string(plan), string(auth)) })
 	if err != nil {
-		if strings.HasPrefix(err.Error(), "plan_not_runnable") {
-			// The core has queued the fallback for this plan; keep its identity so that replan can act on it.
-			r.mu.Lock()
-			r.plans[info.ID] = string(plan)
-			r.cur = current{info: info, version: r.cur.version + 1}
-			r.stopRead()
-			r.mu.Unlock()
+		if errorCode(err) == "plan_not_runnable" {
+			r.keepIdentity(info, plan)
 			return nil
 		}
-		return fmt.Errorf("open plan: %s", redact.Error(err))
+		if pctx.Err() != nil {
+			return errPlayEnded
+		}
+		return fmt.Errorf("stage plan: %s", redact.Error(err))
 	}
 	var route struct {
 		Plan          json.RawMessage `json:"plan"`
 		Executor      string          `json:"executor"`
 		RequireHTTP11 bool            `json:"require_http11"`
+		Handle        string          `json:"handle"`
 	}
-	if err := json.Unmarshal([]byte(out), &route); err != nil {
-		return errors.New("open plan: the route is not the expected JSON")
+	if err := json.Unmarshal([]byte(out), &route); err != nil || route.Handle == "" {
+		return errors.New("stage plan: the route is not the expected JSON")
 	}
+	// The plan is staged: serving starts at ActivatePlan, and a plan the driver will not play is discarded.
 	opened, err := readPlan(route.Plan)
 	if err != nil {
+		r.f.DiscardPlan(route.Handle)
 		return err
 	}
 	var u *url.URL
 	if route.Executor == "gateway" {
 		if u, err = url.Parse(opened.StreamURL); err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" {
-			return errors.New("open plan: a gateway plan's media URL is not a loopback URL")
+			r.f.DiscardPlan(route.Handle)
+			return errors.New("stage plan: a gateway plan's media URL is not a loopback URL")
 		}
 	} else if u, err = resolveMedia(r.c.Request.Origin, opened.StreamURL); err != nil {
+		r.f.DiscardPlan(route.Handle)
 		return err
+	}
+	if pctx.Err() != nil {
+		r.f.DiscardPlan(route.Handle)
+		return errPlayEnded
+	}
+	if err := r.f.ActivatePlan(route.Handle); err != nil {
+		return fmt.Errorf("activate plan: %s", redact.Error(err))
 	}
 	r.rec.plan(operation, info.Transport, route.Executor, route.RequireHTTP11)
 	r.mu.Lock()
 	r.plans[info.ID] = string(plan)
-	r.opened = info.ID
+	r.opened = route.Handle
 	r.cur = current{info: info, url: u, executor: route.Executor, http11: route.RequireHTTP11, version: r.cur.version + 1, opened: route.Plan}
 	r.stopRead()
 	r.mu.Unlock()
 	return nil
+}
+
+// keepIdentity notes a plan the core could not run and has queued the fallback for, so that replan can act on it.
+func (r *playRun) keepIdentity(info planInfo, plan json.RawMessage) {
+	r.mu.Lock()
+	r.plans[info.ID] = string(plan)
+	r.cur = current{info: info, version: r.cur.version + 1}
+	r.stopRead()
+	r.mu.Unlock()
+}
+
+// facadeCall runs fn with a new call ID and has the facade cancel that call if ctx ends first.
+func facadeCall[T any](ctx context.Context, r *playRun, fn func(callID int64) (T, error)) (T, error) {
+	id := r.calls.Add(1)
+	stop := context.AfterFunc(ctx, func() { r.f.Cancel(id) })
+	defer stop()
+	return fn(id)
+}
+
+// mediaHeaders returns the headers of a media request of the plan cur. A gateway plan's
+// requests carry none of the app's credentials: the gateway adds the bearer and the
+// stream headers to every request it forwards. An app plan's request carries the
+// request's headers and the plan's own.
+func (r *playRun) mediaHeaders(cur current) http.Header {
+	if cur.executor == "gateway" {
+		return http.Header{}
+	}
+	return r.api.MediaHeaders(cur.info)
 }
 
 // play posts the start and runs the player on the plan it gets.
@@ -640,12 +717,30 @@ func (r *playRun) play(ctx context.Context) error {
 	}
 	transport := "regular"
 	if !r.c.ForcedRegular {
-		transport = r.f.MediaTransport()
+		out, err := facadeCall(ctx, r, r.f.MediaTransport)
+		if err != nil {
+			return fmt.Errorf("media transport: %s", redact.Error(err))
+		}
+		var adv adviceDoc
+		if json.Unmarshal([]byte(out), &adv) != nil || adv.MediaTransport != "direct" && adv.MediaTransport != "regular" {
+			return errors.New("media transport: the advice is not the expected JSON")
+		}
+		if adv.Stop {
+			// A direct_only device with no Direct path stops: no start is sent, and the stop is the run's error.
+			r.rec.action("stop_direct_only", adv.Reason)
+			r.stopDirectOnly()
+			return r.failed()
+		}
+		transport = adv.MediaTransport
 	}
+	r.mu.Lock()
+	r.sess.features = clientFeatures(transport)
+	sess := r.sess
+	r.mu.Unlock()
 	var st statusDoc
 	_ = json.Unmarshal([]byte(r.f.Status()), &st)
 	r.rec.advice(transport, st.Path)
-	dec, err := r.api.Start(ctx, r.sess, transport, 0)
+	dec, err := r.api.Start(ctx, sess, transport, 0)
 	if err != nil {
 		return err
 	}
@@ -748,7 +843,7 @@ func (r *playRun) readRange(ctx context.Context, cur current, offset, n int64, b
 	if err != nil {
 		return 0, errors.New("build the media request")
 	}
-	req.Header = r.api.MediaHeaders(cur.info)
+	req.Header = r.mediaHeaders(cur)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+n-1))
 	direct := cur.executor == "gateway"
 	client := r.api.http

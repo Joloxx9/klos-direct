@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -49,6 +50,9 @@ type lab struct {
 	registered map[string]bool   // device IDs that registered with coordination
 	signaled   map[string]bool   // device IDs that opened the signaling socket
 	refused    map[string]int    // listener name to TLS handshakes that the client refused
+
+	// mediaKbps is the rate at which the progressive media route serves, in kilobits per second; 0, the default, serves at full speed.
+	mediaKbps atomic.Int64
 }
 
 // The listeners' names; the lab's ports are the origin's port plus these.
@@ -172,12 +176,23 @@ func (l *lab) seen(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"registered": keys(l.registered), "signaled": keys(l.signaled), "refused": l.refused})
 }
 
-// setMode answers POST /mock/mode with {"coord": MODE, "signal": MODE}; a listener left out keeps its mode.
+// setMode answers POST /mock/mode with {"coord": MODE, "signal": MODE}; a listener left out keeps its mode. The key "media_kbps"
+// ("64") slows the progressive media route to that many kilobits per second, below the plan's bitrate, so a Direct play reads slowly
+// enough for the client to ask for a regular sample; "0" serves at full speed again.
 func (l *lab) setMode(w http.ResponseWriter, r *http.Request) {
 	var body map[string]string
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&body); err != nil {
 		problem(w, http.StatusBadRequest, "invalid_request")
 		return
+	}
+	if text, ok := body["media_kbps"]; ok {
+		kbps, err := strconv.ParseInt(text, 10, 64)
+		if err != nil || kbps < 0 {
+			problem(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		l.mediaKbps.Store(kbps)
+		delete(body, "media_kbps")
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()

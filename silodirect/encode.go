@@ -33,9 +33,20 @@ func rename(table map[string]string, label string) string {
 }
 
 type planRoute struct {
-	Plan          json.RawMessage `json:"plan"`
-	Executor      string          `json:"executor"`
-	RequireHTTP11 bool            `json:"require_http11"`
+	Plan           json.RawMessage `json:"plan"`
+	PlanID         string          `json:"plan_id"`
+	Executor       string          `json:"executor"`
+	MediaTransport string          `json:"media_transport"`
+	RequireHTTP11  bool            `json:"require_http11"`
+	Handle         string          `json:"handle"`
+}
+
+// transportAdvice is the answer of MediaTransport: the transport for a start body, why a
+// device that is not Direct is not, and whether a direct_only device must stop.
+type transportAdvice struct {
+	MediaTransport string `json:"media_transport"`
+	Reason         string `json:"reason,omitempty"`
+	Stop           bool   `json:"stop"`
 }
 
 type probeRoute struct {
@@ -56,7 +67,11 @@ type enrollAction struct {
 	ConnectionPath string `json:"connection_path"`
 }
 
-type refreshAction struct{ actionHead }
+type refreshAction struct {
+	actionHead
+	Operation string `json:"operation"`
+	Status    int    `json:"status"`
+}
 
 type replanAction struct {
 	actionHead
@@ -69,6 +84,7 @@ type replanAction struct {
 type stopAction struct {
 	actionHead
 	PlanID string `json:"plan_id"`
+	Reason string `json:"reason"`
 }
 
 type sampleAction struct {
@@ -98,11 +114,11 @@ func encodeAction(a device.Action, connectionPath string) (any, bool) {
 	case device.ActionCredential:
 		return enrollAction{head, a.RequestID, rename(credentialReasons, a.Reason), a.NodeKey, connectionPath}, true
 	case device.ActionRefused:
-		return refreshAction{head}, true
+		return refreshAction{head, a.Op, a.Status}, true
 	case device.ActionFallback:
 		return replanAction{head, a.RouteID, "regular", a.RequireHTTP11, a.Reason}, true
 	case device.ActionStop:
-		return stopAction{head, a.RouteID}, true
+		return stopAction{head, a.RouteID, a.Reason}, true
 	case device.ActionSample:
 		return sampleAction{head, a.SampleID, a.RouteID, a.MaxBytes, a.MaxMs, a.RequireHTTP11}, true
 	case device.ActionReopen:

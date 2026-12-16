@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/coder/websocket v1.8.15
-	github.com/darthShadow/shunpike v0.2.2-0.20261216204401-72025367f5f3
+	github.com/darthShadow/shunpike v0.2.2
 	github.com/quic-go/quic-go v0.66.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	tailscale.com v1.106.1

@@ -95,7 +95,7 @@ func (r *playRun) readResource(ctx context.Context, client *http.Client, cur cur
 	if err != nil {
 		return 0, 0
 	}
-	req.Header = r.api.MediaHeaders(cur.info)
+	req.Header = r.mediaHeaders(cur)
 	res, err := client.Do(req)
 	if err != nil {
 		return 0, 0

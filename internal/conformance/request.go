@@ -42,6 +42,16 @@ func (r Request) Header(name string) string {
 	return ""
 }
 
+// Bearer returns the token of the request's Authorization header, which the driver gives
+// the facade as the media authorization; false when the header is not a bearer token.
+func (r Request) Bearer() (string, bool) {
+	scheme, token, ok := strings.Cut(r.Header("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
+		return "", false
+	}
+	return token, true
+}
+
 // ParseRequest reads and checks a request file's bytes. An unknown field is an
 // error, so a misspelled key does not pass for a default.
 func ParseRequest(raw []byte) (Request, error) {

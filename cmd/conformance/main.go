@@ -36,7 +36,7 @@ const (
 	// ticketHeader carries the enrollment ticket on coordination requests.
 	ticketHeader = "Silo-Signaling-Ticket"
 	// lowPowerState is the platform state that --low-power installs.
-	lowPowerState = `{"low_power":true,"foreground":true,"background_media":false,"route_epoch":1}`
+	lowPowerState = `{"low_power":true,"foreground":true,"route_epoch":1}`
 )
 
 func main() {

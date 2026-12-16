@@ -5,9 +5,10 @@
 //
 //   - A client is a uintptr_t handle from silodirect_new; 0 is never valid.
 //   - A function that can fail returns a char* error and NULL on success. The
-//     error is the facade's error text: a code, then optionally ": " and a
-//     detail (stale, closed, plan_not_runnable, invalid_argument, not_ready,
-//     internal). A result string comes back through a char** out-parameter.
+//     error is JSON, {"code":"<code>","detail":"<detail>"}, with no detail member
+//     when there is none; the codes are stale, closed, plan_not_runnable,
+//     invalid_argument, not_ready, cancelled and internal. A result string comes
+//     back through a char** out-parameter.
 //   - Every returned char* is allocated by this library. Free it with
 //     silodirect_free, and nothing else.
 //   - Strings in are NUL-terminated UTF-8 and stay the caller's.
@@ -16,12 +17,14 @@
 package main
 
 /*
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 */
 import "C"
 
 import (
+	"encoding/json"
 	"sync"
 	"unsafe"
 
@@ -37,7 +40,17 @@ var (
 	issued  uintptr // the last handle handed out
 )
 
-// get returns the client for h, or the error text that says why there is none:
+// fixed returns the error JSON for a code and a fixed detail, the shape the
+// facade's own errors have.
+func fixed(code, detail string) string {
+	b, _ := json.Marshal(struct {
+		Code   string `json:"code"`
+		Detail string `json:"detail,omitempty"`
+	}{code, detail})
+	return string(b)
+}
+
+// get returns the client for h, or the error JSON that says why there is none:
 // a handle that was issued and is gone is closed, any other is invalid.
 func get(h C.uintptr_t) (*silodirect.Client, string) { return lookup(h, false) }
 
@@ -53,9 +66,9 @@ func lookup(h C.uintptr_t, retire bool) (*silodirect.Client, string) {
 		return c, ""
 	}
 	if h != 0 && uintptr(h) <= issued {
-		return nil, "closed"
+		return nil, fixed("closed", "")
 	}
-	return nil, "invalid_argument: unknown handle"
+	return nil, fixed("invalid_argument", "unknown handle")
 }
 
 // errText returns the C error for err: NULL for nil.
@@ -72,7 +85,7 @@ func silodirect_free(p unsafe.Pointer) { C.free(p) }
 //export silodirect_new
 func silodirect_new(baseURL, deviceID *C.char, nodeKey *C.uchar, nodeKeyN C.int, out *C.uintptr_t) *C.char {
 	if out == nil {
-		return C.CString("invalid_argument: out is NULL")
+		return C.CString(fixed("invalid_argument", "out is NULL"))
 	}
 	cfg := &silodirect.Config{BaseURL: C.GoString(baseURL), DeviceID: C.GoString(deviceID)}
 	if nodeKey != nil && nodeKeyN > 0 {
@@ -113,6 +126,13 @@ func silodirect_set_local_route(h C.uintptr_t, active C.int) {
 	}
 }
 
+//export silodirect_set_background_media
+func silodirect_set_background_media(h C.uintptr_t, playing C.bool) {
+	if c, _ := get(h); c != nil {
+		c.SetBackgroundMedia(bool(playing))
+	}
+}
+
 //export silodirect_set_ticket
 func silodirect_set_ticket(h C.uintptr_t, enrollID, ticket *C.char, expiresAtUnixMs C.longlong) *C.char {
 	c, msg := get(h)
@@ -138,57 +158,125 @@ func silodirect_note_intent(h C.uintptr_t, kind *C.char) {
 	}
 }
 
-// silodirect_media_transport returns "direct" or "regular", or NULL for a
-// handle that is not open.
+// silodirect_media_transport returns TransportAdvice JSON through out. call_id
+// names the call for silodirect_cancel.
 //
 //export silodirect_media_transport
-func silodirect_media_transport(h C.uintptr_t) *C.char {
-	c, _ := get(h)
-	if c == nil {
-		return nil
-	}
-	return C.CString(c.MediaTransport())
-}
-
-//export silodirect_open_plan
-func silodirect_open_plan(h C.uintptr_t, plan *C.char, out **C.char) *C.char {
+func silodirect_media_transport(h C.uintptr_t, callID C.longlong, out **C.char) *C.char {
 	if out == nil {
-		return C.CString("invalid_argument: out is NULL")
+		return C.CString(fixed("invalid_argument", "out is NULL"))
 	}
 	c, msg := get(h)
 	if c == nil {
 		return C.CString(msg)
 	}
-	route, err := c.OpenPlan(C.GoString(plan))
+	advice, err := c.MediaTransport(int64(callID))
+	if err != nil {
+		return errText(err)
+	}
+	*out = C.CString(advice)
+	return nil
+}
+
+// silodirect_cancel ends the call that holds call_id, or the call that starts with
+// it next.
+//
+//export silodirect_cancel
+func silodirect_cancel(h C.uintptr_t, callID C.longlong) {
+	if c, _ := get(h); c != nil {
+		c.Cancel(int64(callID))
+	}
+}
+
+// silodirect_stage_plan takes playback_plan JSON and MediaAuthorization JSON and
+// returns PlanRoute JSON through out, with the handle that the next three calls
+// take. Nothing serves until silodirect_activate_plan.
+//
+//export silodirect_stage_plan
+func silodirect_stage_plan(h C.uintptr_t, callID C.longlong, plan, authorization *C.char, out **C.char) *C.char {
+	if out == nil {
+		return C.CString(fixed("invalid_argument", "out is NULL"))
+	}
+	c, msg := get(h)
+	if c == nil {
+		return C.CString(msg)
+	}
+	route, err := c.StagePlan(int64(callID), C.GoString(plan), C.GoString(authorization))
 	if err != nil {
 		return errText(err)
 	}
 	*out = C.CString(route)
 	return nil
+}
+
+//export silodirect_activate_plan
+func silodirect_activate_plan(h C.uintptr_t, handle *C.char) *C.char {
+	c, msg := get(h)
+	if c == nil {
+		return C.CString(msg)
+	}
+	return errText(c.ActivatePlan(C.GoString(handle)))
+}
+
+//export silodirect_update_authorization
+func silodirect_update_authorization(h C.uintptr_t, handle, authorization *C.char) *C.char {
+	c, msg := get(h)
+	if c == nil {
+		return C.CString(msg)
+	}
+	return errText(c.UpdateAuthorization(C.GoString(handle), C.GoString(authorization)))
+}
+
+//export silodirect_discard_plan
+func silodirect_discard_plan(h C.uintptr_t, handle *C.char) {
+	if c, _ := get(h); c != nil {
+		c.DiscardPlan(C.GoString(handle))
+	}
 }
 
 //export silodirect_close_plan
-func silodirect_close_plan(h C.uintptr_t, planID *C.char) {
+func silodirect_close_plan(h C.uintptr_t, handle *C.char) {
 	if c, _ := get(h); c != nil {
-		c.ClosePlan(C.GoString(planID))
+		c.ClosePlan(C.GoString(handle))
 	}
 }
 
+// silodirect_dismiss_action retires one pending action. plan_id is "" for the whole
+// action, or names one plan of a reopen_plans action.
+//
+//export silodirect_dismiss_action
+func silodirect_dismiss_action(h C.uintptr_t, actionID, planID *C.char) *C.char {
+	c, msg := get(h)
+	if c == nil {
+		return C.CString(msg)
+	}
+	return errText(c.DismissAction(C.GoString(actionID), C.GoString(planID)))
+}
+
 //export silodirect_open_probe
-func silodirect_open_probe(h C.uintptr_t, sizeBytes C.longlong, out **C.char) *C.char {
+func silodirect_open_probe(h C.uintptr_t, callID, sizeBytes C.longlong, authorization *C.char, out **C.char) *C.char {
 	if out == nil {
-		return C.CString("invalid_argument: out is NULL")
+		return C.CString(fixed("invalid_argument", "out is NULL"))
 	}
 	c, msg := get(h)
 	if c == nil {
 		return C.CString(msg)
 	}
-	route, err := c.OpenProbe(int64(sizeBytes))
+	route, err := c.OpenProbe(int64(callID), int64(sizeBytes), C.GoString(authorization))
 	if err != nil {
 		return errText(err)
 	}
 	*out = C.CString(route)
 	return nil
+}
+
+//export silodirect_sample_failed
+func silodirect_sample_failed(h C.uintptr_t, sampleID *C.char) *C.char {
+	c, msg := get(h)
+	if c == nil {
+		return C.CString(msg)
+	}
+	return errText(c.SampleFailed(C.GoString(sampleID)))
 }
 
 //export silodirect_record_reading
@@ -226,7 +314,7 @@ func silodirect_status(h C.uintptr_t) *C.char {
 //export silodirect_wait_change
 func silodirect_wait_change(h C.uintptr_t, timeoutMs C.longlong, generation *C.longlong) *C.char {
 	if generation == nil {
-		return C.CString("invalid_argument: generation is NULL")
+		return C.CString(fixed("invalid_argument", "generation is NULL"))
 	}
 	c, msg := get(h)
 	if c == nil {

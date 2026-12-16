@@ -251,6 +251,7 @@ func coldPlay(ctx context.Context, c Config, rec *recorder, engine *engineHandle
 		advice = "direct"
 	}
 	rec.advice(advice, pathClass)
+	sess.features = clientFeatures(advice)
 	dec, err := c.API.Start(ctx, sess, advice, 0)
 	if err != nil {
 		return err

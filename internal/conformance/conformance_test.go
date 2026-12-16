@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -446,9 +448,9 @@ func TestColdMediaErrorHoldsNoQuery(t *testing.T) {
 }
 
 // noSecrets fails the test when s holds anything the driver must never print.
-func noSecrets(t *testing.T, s string) {
+func noSecrets(t *testing.T, s string, also ...string) {
 	t.Helper()
-	for _, bad := range []string{"HEADERSECRET", secretPlan, secretQuery, secretTicket, secretGateway, secretPath, "st=", "Bearer"} {
+	for _, bad := range append([]string{"HEADERSECRET", secretPlan, secretQuery, secretTicket, secretGateway, secretPath, "st=", "Bearer"}, also...) {
 		if strings.Contains(s, bad) {
 			t.Errorf("the output holds %q: %s", bad, s)
 		}
@@ -467,20 +469,31 @@ func mustKey(t *testing.T, dir string) []byte {
 // fakeFacade stands in for silodirect.Client: it raises an enroll action until a ticket
 // arrives and returns each plan unchanged, with the executor it is given.
 type fakeFacade struct {
-	mu          sync.Mutex
-	executor    string
-	gateway     string // the base URL a gateway plan's media is moved to
-	gatewayPath string // a path in front of the plan's stream path, as a gateway token is
-	path        string // the path class Status reports; regular when empty
-	pending     bool
-	extra       []string // actions the test adds, as JSON
-	tickets     []string
-	readings    []string
-	opened      []string
-	closedPlans []string
-	closed      atomic.Bool
-	key         []byte
-	leaveURLs   bool // a gateway plan's subtitle and font URLs name a host that is not the loopback address
+	mu             sync.Mutex
+	executor       string
+	gateway        string // the base URL a gateway plan's media is moved to
+	gatewayPath    string // a path in front of the plan's stream path, as a gateway token is
+	path           string // the path class Status reports; regular when empty
+	pending        bool
+	extra          []string // actions the test adds, as JSON
+	tickets        []string
+	readings       []string
+	sampleFailed   []string // the sample IDs the driver said it could not take
+	opened         []string // the plans the facade was asked to stage
+	events         []string // "stage:<handle>", "activate:<handle>" and "discard:<handle>", in call order
+	authorizations []string // the media authorization of each StagePlan
+	closedPlans    []string // the handles the driver closed
+	cancelled      []int64  // the call IDs the driver cancelled
+	seq            int
+	advice         string        // the answer to MediaTransport; regular when empty
+	adviceWait     chan struct{} // MediaTransport waits for a Cancel, when set, and answers cancelled
+	closed         atomic.Bool
+	key            []byte
+	leaveURLs      bool // a gateway plan's subtitle and font URLs name a host that is not the loopback address
+	// bearer and gwHeaders are what a gateway forwards with every request: the bearer of the media authorization and the plan's own stream headers.
+	bearer    string
+	gwHeaders map[string]string
+	gwSeen    []http.Header // the headers each request reached the gateway with
 }
 
 func (f *fakeFacade) SetCapability(string) error { return nil }
@@ -494,17 +507,55 @@ func (f *fakeFacade) SetTicket(id, ticket string, _ int64) error {
 }
 func (f *fakeFacade) EnrollFailed(string, string) error { return nil }
 func (f *fakeFacade) NoteIntent(string)                 {}
-func (f *fakeFacade) MediaTransport() string            { return "regular" }
-func (f *fakeFacade) OpenPlan(plan string) (string, error) {
+func (f *fakeFacade) MediaTransport(callID int64) (string, error) {
+	if f.adviceWait != nil {
+		<-f.adviceWait
+		return "", errors.New(`{"code":"cancelled"}`)
+	}
+	if f.advice != "" {
+		return f.advice, nil
+	}
+	return regularAdvice, nil
+}
+
+func (f *fakeFacade) Cancel(callID int64) {
+	f.mu.Lock()
+	f.cancelled = append(f.cancelled, callID)
+	f.mu.Unlock()
+	if f.adviceWait != nil {
+		close(f.adviceWait)
+	}
+}
+
+const (
+	regularAdvice = `{"media_transport":"regular","stop":false}`
+	directAdvice  = `{"media_transport":"direct","stop":false}`
+)
+
+// StagePlan returns each plan with the executor it is given. A gateway plan is what the bundle returns: its media URL is on the gateway, its
+// stream.headers is empty, and the bearer and the plan's own stream headers stay with the gateway, which adds them to every request.
+func (f *fakeFacade) StagePlan(callID int64, plan, authorization string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.opened = append(f.opened, plan)
+	f.authorizations = append(f.authorizations, authorization)
+	var auth struct {
+		Bearer string `json:"bearer"`
+	}
+	_ = json.Unmarshal([]byte(authorization), &auth)
 	var p map[string]any
 	_ = json.Unmarshal([]byte(plan), &p)
 	if f.executor == "gateway" {
-		p["stream"].(map[string]any)["url"] = f.gateway + f.gatewayPath + "/api/v2/stream/" + session1 + "?st=" + secretQuery
-	}
-	if f.executor == "gateway" {
+		f.bearer = auth.Bearer
+		stream := p["stream"].(map[string]any)
+		f.gwHeaders = map[string]string{}
+		if own, ok := stream["headers"].(map[string]any); ok {
+			for k, v := range own {
+				f.gwHeaders[k] = v.(string)
+			}
+		}
+		stream["headers"] = map[string]any{}
+		stream["url"] = f.gateway + f.gatewayPath + "/api/v2/stream/" + session1 + "?k=" + secretQuery
 		base := f.gateway
 		if f.leaveURLs {
 			base = strings.Replace(base, "127.0.0.1", "localhost", 1)
@@ -521,18 +572,41 @@ func (f *fakeFacade) OpenPlan(plan string) (string, error) {
 			}
 		}
 	}
-	b, _ := json.Marshal(map[string]any{"plan": p, "executor": f.executor, "require_http11": false})
+	f.seq++
+	handle := strconv.Itoa(f.seq) + ":" + p["plan_id"].(string)
+	f.events = append(f.events, "stage:"+handle)
+	b, _ := json.Marshal(map[string]any{"plan": p, "executor": f.executor, "require_http11": false, "handle": handle})
 	return string(b), nil
 }
-func (f *fakeFacade) ClosePlan(id string) {
+
+func (f *fakeFacade) ActivatePlan(handle string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.closedPlans = append(f.closedPlans, id)
+	f.events = append(f.events, "activate:"+handle)
+	return nil
+}
+
+func (f *fakeFacade) DiscardPlan(handle string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "discard:"+handle)
+}
+
+func (f *fakeFacade) ClosePlan(handle string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closedPlans = append(f.closedPlans, handle)
 }
 func (f *fakeFacade) RecordReading(r string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.readings = append(f.readings, r)
+	return nil
+}
+func (f *fakeFacade) SampleFailed(sampleID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sampleFailed = append(f.sampleFailed, sampleID)
 	return nil
 }
 func (f *fakeFacade) Status() string {
@@ -562,6 +636,38 @@ func (f *fakeFacade) addAction(js string) {
 	f.mu.Lock()
 	f.extra = append(f.extra, js)
 	f.mu.Unlock()
+}
+
+// newGateway starts a stand-in for the bundle's loopback gateway in front of the mock and returns its base URL. It records the headers each request
+// reached it with, then forwards the request with what the route holds: the bearer, the device ID and the plan's own stream headers.
+func (m *mock) newGateway(t *testing.T, f *fakeFacade) string {
+	t.Helper()
+	target, _ := url.Parse(m.srv.URL)
+	rp := httputil.NewSingleHostReverseProxy(target)
+	director := rp.Director
+	rp.Director = func(r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.gwSeen = append(f.gwSeen, r.Header.Clone())
+		r.URL.Path = strings.TrimPrefix(r.URL.Path, f.gatewayPath)
+		director(r)
+		r.Header.Set("Authorization", "Bearer "+f.bearer)
+		r.Header.Set("X-Silo-Device-Id", deviceID)
+		for k, v := range f.gwHeaders {
+			r.Header.Set(k, v)
+		}
+	}
+	srv := httptest.NewServer(rp)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// gatewayFacade returns a facade that plays through a gateway in front of the mock.
+func (m *mock) gatewayFacade(t *testing.T) *fakeFacade {
+	t.Helper()
+	f := &fakeFacade{executor: "gateway", pending: true}
+	f.gateway = m.newGateway(t, f)
+	return f
 }
 
 func (m *mock) playConfig(t *testing.T, script []Op, state string, f *fakeFacade) Config {
@@ -636,7 +742,7 @@ func TestPlayEnrollsOnceAcrossTwoRunsWithOneState(t *testing.T) {
 
 func TestPlayGatewayPlanCountsDirectBytes(t *testing.T) {
 	m := newMock(t)
-	f := &fakeFacade{executor: "gateway", gateway: m.srv.URL, pending: true}
+	f := m.gatewayFacade(t)
 	rec := RunPlay(context.Background(), m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 0.4}}, t.TempDir(), f))
 	if !rec.Complete || rec.BytesDirect == 0 || rec.BytesRegular != 0 || rec.Plans[0].Executor != "gateway" {
 		t.Errorf("record = %+v, want direct bytes only through a gateway plan", rec)
@@ -674,7 +780,7 @@ func TestPlayReplanActionPostsARegularReplanAndReopensTheMedia(t *testing.T) {
 // directFacade advises direct, so the mock's plan is a direct one.
 type directFacade struct{ *fakeFacade }
 
-func (directFacade) MediaTransport() string { return "direct" }
+func (directFacade) MediaTransport(int64) (string, error) { return directAdvice, nil }
 
 func TestPlayStopDirectOnlyEndsTheRunIncomplete(t *testing.T) {
 	m := newMock(t)
@@ -711,7 +817,7 @@ func TestPlayStopDirectOnlyTearsThePlayDownAtOnce(t *testing.T) {
 	if elapsed > 1500*time.Millisecond {
 		t.Errorf("the run took %v: it kept playing after stop_direct_only until its script's stop at 3 s", elapsed)
 	}
-	if len(closedPlans) != 1 || closedPlans[0] != "plan:regular0001" || !f.closed.Load() {
+	if len(closedPlans) != 1 || closedPlans[0] != "1:plan:regular0001" || !f.closed.Load() {
 		t.Errorf("plans closed %v, facade closed %v: want the open plan closed once and the facade closed", closedPlans, f.closed.Load())
 	}
 }
@@ -832,22 +938,22 @@ func TestPlayRecordCarriesItsStartTime(t *testing.T) {
 	}
 }
 
-// A plan the core cannot open leaves its fallback queued: OpenPlan answers plan_not_runnable with the replan action already raised.
+// A plan the core cannot open leaves its fallback queued: StagePlan answers plan_not_runnable with the replan action already raised.
 type notRunnableFacade struct {
 	*fakeFacade
 	once sync.Once
 }
 
-func (*notRunnableFacade) MediaTransport() string { return "direct" }
+func (*notRunnableFacade) MediaTransport(int64) (string, error) { return directAdvice, nil }
 
-func (n *notRunnableFacade) OpenPlan(plan string) (string, error) {
+func (n *notRunnableFacade) StagePlan(callID int64, plan, authorization string) (string, error) {
 	refused := false
 	n.once.Do(func() { refused = true })
 	if refused {
 		n.addAction(`{"id":"a2","type":"replan","generation":2,"plan_id":"plan:direct0001","media_transport":"regular","require_http11":false,"reason":"path_lost"}`)
-		return "", errors.New("plan_not_runnable")
+		return "", errors.New(`{"code":"plan_not_runnable"}`)
 	}
-	return n.fakeFacade.OpenPlan(plan)
+	return n.fakeFacade.StagePlan(callID, plan, authorization)
 }
 
 func TestPlayFallbackQueuedDuringTheOpenIsNotLost(t *testing.T) {
@@ -956,8 +1062,8 @@ func TestPlayAStopWithOpsAfterItEndsOnlyThatPlay(t *testing.T) {
 	f.mu.Lock()
 	closedPlans := append([]string(nil), f.closedPlans...)
 	f.mu.Unlock()
-	if len(closedPlans) != 1 || closedPlans[0] != "plan:regular0001" {
-		t.Errorf("plans closed: %v, want the first play's plan once", closedPlans)
+	if len(closedPlans) != 1 || closedPlans[0] != "1:plan:regular0001" {
+		t.Errorf("plans closed: %v, want the first play's open once, by its handle", closedPlans)
 	}
 	// The startup is the first play's (short), though the second play's took 0.7 s; the stall is the first play's, closed at its stop.
 	if rec.StartupS <= 0 || rec.StartupS > 0.5 {
@@ -1052,5 +1158,245 @@ func TestSampleOfAnErrorStatusIsNoReading(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.readings) != 0 {
 		t.Errorf("an HTTP 500 sample gave readings %v, want none", f.readings)
+	}
+	// With no reading to give, the driver retires the action: left alone, it stays pending in the core.
+	if !slices.Equal(f.sampleFailed, []string{"s1"}) {
+		t.Errorf("an HTTP 500 sample reported failed samples %v, want [s1]", f.sampleFailed)
+	}
+}
+
+// featuresOf returns the client_features of a start or replan body.
+func featuresOf(t *testing.T, body map[string]any) []string {
+	t.Helper()
+	list, ok := body["client_features"].([]any)
+	if !ok {
+		t.Fatalf("the body has no client_features list: %v", body)
+	}
+	var out []string
+	for _, f := range list {
+		out = append(out, f.(string))
+	}
+	return out
+}
+
+var (
+	directFeatures  = []string{"playback_plan_v3", "header_authenticated_media_v1"}
+	regularFeatures = []string{"playback_plan_v3", "header_authenticated_media_v1", "authorized_media_origins_v1"}
+)
+
+// A start authenticates its media by header on every transport, so the server signs no media URL; only a regular start also lists the origins
+// feature. A replan sends the list of its start, though it asks for another transport.
+func TestStartsListTheirFeaturesAndEachReplanRepeatsItsStarts(t *testing.T) {
+	t.Run("direct start and its regular replan", func(t *testing.T) {
+		m := newMock(t)
+		base := &fakeFacade{executor: "app", pending: true}
+		f := &directFacade{fakeFacade: base}
+		cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 0.5}, {Op: "stop", AtS: 0.5}}, t.TempDir(), base)
+		cfg.NewFacade = func([]byte, Request) (Facade, error) { return f, nil }
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			base.addAction(`{"id":"a2","type":"replan","generation":2,"plan_id":"plan:direct0001","media_transport":"regular","require_http11":false,"reason":"path_lost"}`)
+		}()
+		rec := RunPlay(context.Background(), cfg)
+		_, _, starts := m.seen()
+		m.mu.Lock()
+		replans := append([]map[string]any(nil), m.replans...)
+		m.mu.Unlock()
+		if !rec.Complete || len(starts) != 1 || len(replans) != 1 {
+			t.Fatalf("complete %v (%s), %d starts, %d replans, want one of each", rec.Complete, rec.Error, len(starts), len(replans))
+		}
+		if got := featuresOf(t, starts[0]); !slices.Equal(got, directFeatures) {
+			t.Errorf("a direct start lists %v, want %v", got, directFeatures)
+		}
+		if got := featuresOf(t, replans[0]); !slices.Equal(got, directFeatures) {
+			t.Errorf("the replan lists %v, want its direct start's %v", got, directFeatures)
+		}
+	})
+	t.Run("regular start and its replan", func(t *testing.T) {
+		m := newMock(t)
+		f := &fakeFacade{executor: "app", pending: true}
+		cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 0.5}, {Op: "stop", AtS: 0.5}}, t.TempDir(), f)
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			f.addAction(`{"id":"a2","type":"replan","generation":2,"plan_id":"plan:regular0001","media_transport":"regular","require_http11":false,"reason":"path_lost"}`)
+		}()
+		rec := RunPlay(context.Background(), cfg)
+		_, _, starts := m.seen()
+		m.mu.Lock()
+		replans := append([]map[string]any(nil), m.replans...)
+		m.mu.Unlock()
+		if !rec.Complete || len(starts) != 1 || len(replans) != 1 {
+			t.Fatalf("complete %v (%s), %d starts, %d replans, want one of each", rec.Complete, rec.Error, len(starts), len(replans))
+		}
+		for name, body := range map[string]map[string]any{"start": starts[0], "replan": replans[0]} {
+			if got := featuresOf(t, body); !slices.Equal(got, regularFeatures) {
+				t.Errorf("a regular %s lists %v, want %v", name, got, regularFeatures)
+			}
+		}
+	})
+	t.Run("cold starts", func(t *testing.T) {
+		for _, tc := range []struct {
+			path string
+			want []string
+		}{{"direct", directFeatures}, {"none", regularFeatures}} {
+			m := newMock(t)
+			cfg := m.config(t, []Op{{Op: "hold_engine", AtS: 0}, {Op: "play", AtS: 0.2}}, t.TempDir())
+			cfg.Launcher = &fakeLauncher{path: tc.path}
+			if rec := RunCold(context.Background(), cfg); !rec.Complete {
+				t.Fatalf("path %s: %+v", tc.path, rec)
+			}
+			_, _, starts := m.seen()
+			if len(starts) != 1 || !slices.Equal(featuresOf(t, starts[0]), tc.want) {
+				t.Errorf("path %s: starts %v, want features %v", tc.path, starts, tc.want)
+			}
+		}
+	})
+}
+
+// A gateway plan's media requests carry none of the app's credentials: the gateway adds the bearer and the stream headers, and the run's reads
+// succeed only because it does. No output holds the bearer the driver gave the facade.
+func TestGatewayRequestsCarryNoCredentialAndNoOutputHoldsTheBearer(t *testing.T) {
+	m := newMock(t)
+	f := m.gatewayFacade(t)
+	m.set(func() { m.subs = true })
+	script := []Op{{Op: "play", AtS: 0}, {Op: "resources", AtS: 0.3}, {Op: "stop", AtS: 0.6}}
+	rec := RunPlay(context.Background(), m.playConfig(t, script, t.TempDir(), f))
+	if !rec.Complete || rec.BytesDirect == 0 || len(rec.Resources) != 3 {
+		t.Fatalf("record = %+v, want a complete run that read the stream and three resources through the gateway", rec)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.authorizations) != 1 || f.authorizations[0] != `{"bearer":"HEADERSECRET"}` {
+		t.Fatalf("the facade was given %v, want the request's bearer and nothing else", f.authorizations)
+	}
+	if len(f.gwSeen) < 4 {
+		t.Fatalf("the gateway saw %d requests, want the stream's and three resources'", len(f.gwSeen))
+	}
+	for i, h := range f.gwSeen {
+		for _, name := range []string{"Authorization", "Cookie", "X-Plan-Header", "X-Profile-Id", "X-Silo-Device-Id"} {
+			if v := h.Values(name); len(v) != 0 {
+				t.Errorf("request %d reached the gateway with %s", i, name)
+			}
+		}
+	}
+	var b strings.Builder
+	if err := Print(&b, rec); err != nil {
+		t.Fatal(err)
+	}
+	noSecrets(t, b.String(), "HEADERSECRET")
+	if raw, err := json.Marshal(rec); err != nil {
+		t.Fatal(err)
+	} else {
+		noSecrets(t, string(raw), "HEADERSECRET")
+	}
+}
+
+// A plan is staged, then activated, and nothing else happens to it while the play runs; the run's own end closes the facade.
+func TestAPlanIsStagedThenActivated(t *testing.T) {
+	m := newMock(t)
+	f := &fakeFacade{executor: "app", pending: true}
+	rec := RunPlay(context.Background(), m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 0.4}}, t.TempDir(), f))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !rec.Complete || !slices.Equal(f.events, []string{"stage:1:plan:regular0001", "activate:1:plan:regular0001"}) {
+		t.Errorf("complete %v (%s), events %v, want a stage and then its activation", rec.Complete, rec.Error, f.events)
+	}
+}
+
+// A staged plan the driver will not play is discarded, never activated.
+func TestAStagedPlanTheDriverCannotPlayIsDiscarded(t *testing.T) {
+	m := newMock(t)
+	f := &fakeFacade{executor: "gateway", gateway: "http://localhost:1", pending: true}
+	rec := RunPlay(context.Background(), m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 0.4}}, t.TempDir(), f))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if rec.Complete || !strings.Contains(rec.Error, "loopback") || !slices.Equal(f.events, []string{"stage:1:plan:regular0001", "discard:1:plan:regular0001"}) {
+		t.Errorf("complete %v (%s), events %v, want an incomplete run and the staged plan discarded", rec.Complete, rec.Error, f.events)
+	}
+}
+
+// A direct_only device that MediaTransport tells to stop sends no start: the run records stop_direct_only and ends with it as its error.
+func TestPlayStopAdviceSendsNoStartAndEndsTheRun(t *testing.T) {
+	m := newMock(t)
+	f := &fakeFacade{executor: "app", pending: true, advice: `{"media_transport":"regular","reason":"no_credential","stop":true}`}
+	cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 3}, {Op: "stop", AtS: 3}}, t.TempDir(), f)
+	cfg.Request.ConnectionPath = "direct_only"
+	begin := time.Now()
+	rec := RunPlay(context.Background(), cfg)
+	_, _, starts := m.seen()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	stopped := false
+	for _, a := range rec.Actions {
+		stopped = stopped || a.Type == "stop_direct_only"
+	}
+	switch {
+	case rec.Complete || !strings.Contains(rec.Error, "stop_direct_only") || !stopped:
+		t.Errorf("record = %+v, want an incomplete run with a stop_direct_only action that names it in its error", rec)
+	case len(starts) != 0 || len(f.opened) != 0 || rec.BytesRegular != 0:
+		t.Errorf("%d starts, %d plans staged, %d regular bytes, want none of them", len(starts), len(f.opened), rec.BytesRegular)
+	case time.Since(begin) > 1500*time.Millisecond || !f.closed.Load():
+		t.Errorf("the run took %v and closed the facade %v: it must end at once", time.Since(begin), f.closed.Load())
+	}
+}
+
+// A run that ends while MediaTransport waits has the facade cancel that call.
+func TestARunThatEndsWhileTheAdviceWaitsCancelsTheCall(t *testing.T) {
+	m := newMock(t)
+	f := &fakeFacade{executor: "app", pending: true, adviceWait: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	rec := RunPlay(ctx, m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 5}}, t.TempDir(), f))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if rec.Complete || !slices.Equal(f.cancelled, []int64{1}) {
+		t.Errorf("complete %v (%s), cancelled %v, want the one MediaTransport call cancelled", rec.Complete, rec.Error, f.cancelled)
+	}
+}
+
+// The record keeps the keys the verdict reads: the run's complete, error, bytes_regular and plans[].media_transport, and each action's type, at_ms and reason.
+func TestTheRecordKeepsItsShape(t *testing.T) {
+	m := newMock(t)
+	f := &fakeFacade{executor: "app", pending: true}
+	cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 0.5}, {Op: "stop", AtS: 0.5}}, t.TempDir(), f)
+	go func() {
+		// The sample comes once the play's plan is live.
+		waitFor(func() bool {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return slices.ContainsFunc(f.events, func(e string) bool { return strings.HasPrefix(e, "activate:") })
+		})
+		f.addAction(`{"id":"a2","type":"regular_sample","generation":2,"sample_id":"s1","plan_id":"plan:regular0001","max_bytes":65536,"max_ms":3000,"require_http11":false}`)
+	}()
+	rec := RunPlay(context.Background(), cfg)
+	var b strings.Builder
+	if err := Print(&b, rec); err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(b.String()), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for k := range doc {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	want := []string{"actions", "advice_at_post", "bytes_direct", "bytes_regular", "bytes_sample", "complete", "error", "plans", "regular_protocols", "resources",
+		"seek_s", "stall_total_s", "stalls", "startup_s", "status_final", "t0_unix_ns"}
+	if !slices.Equal(keys, want) {
+		t.Errorf("the record's keys are %v, want %v", keys, want)
+	}
+	var plans, actions []map[string]any
+	_ = json.Unmarshal(doc["plans"], &plans)
+	_ = json.Unmarshal(doc["actions"], &actions)
+	var sample map[string]any
+	for _, a := range actions {
+		if a["type"] == "regular_sample" {
+			sample = a
+		}
+	}
+	if len(plans) != 1 || plans[0]["media_transport"] != "regular" || sample == nil || sample["at_ms"] == nil || sample["reason"] == nil {
+		t.Errorf("plans %v, actions %v: want the keys the verdict reads", plans, actions)
 	}
 }

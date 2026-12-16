@@ -1,8 +1,10 @@
 package plan
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,34 +23,55 @@ const (
 
 var extra = []string{"windowed", "position", "duration"}
 
-// fakeCore records the routes Open asks for and answers loopback URLs as the
+// fakeCore records the routes Open stages and answers loopback URLs as the
 // gateway does: the resource's path, then its query when the resource carries one.
 type fakeCore struct {
-	routes    []device.Route
-	abandoned [][2]string
-	err       error
+	routes []device.Route
+	failed [][2]string
+	staged []*fakeStaged
+	err    error
 }
 
-func (f *fakeCore) OpenRoute(r device.Route) ([]string, error) {
+// fakeStaged is a staged route that records what the caller does with it.
+type fakeStaged struct {
+	ref       device.RouteRef
+	urls      []string
+	activated bool
+	discarded bool
+}
+
+func (s *fakeStaged) Ref() device.RouteRef { return s.ref }
+func (s *fakeStaged) URLs() []string       { return s.urls }
+func (s *fakeStaged) Activate() error      { s.activated = true; return nil }
+func (s *fakeStaged) Discard()             { s.discarded = true }
+
+func (f *fakeCore) StageRoute(_ context.Context, r device.Route) (Staged, error) {
 	f.routes = append(f.routes, r)
 	if f.err != nil {
 		return nil, f.err
 	}
-	if r.Regular {
-		return nil, nil
-	}
-	urls := make([]string, len(r.Resources))
-	for i, res := range r.Resources {
-		urls[i] = loop + res.Path
-		if res.RawQuery != "" {
-			urls[i] += "?" + res.RawQuery
+	st := &fakeStaged{ref: device.RouteRef{ID: r.ID, Serial: uint64(len(f.routes))}}
+	if !r.Regular {
+		st.urls = make([]string, len(r.Resources))
+		for i, res := range r.Resources {
+			st.urls[i] = loop + res.Path
+			if res.RawQuery != "" {
+				st.urls[i] += "?" + res.RawQuery
+			}
 		}
 	}
-	return urls, nil
+	f.staged = append(f.staged, st)
+	return st, nil
 }
 
-func (f *fakeCore) Abandon(id, reason string) {
-	f.abandoned = append(f.abandoned, [2]string{id, reason})
+func (f *fakeCore) FailOpen(id, reason string) device.RouteRef {
+	f.failed = append(f.failed, [2]string{id, reason})
+	return device.RouteRef{ID: id, Serial: uint64(100 + len(f.failed))}
+}
+
+// openPlain opens a plan with no injected headers, as most tests do.
+func openPlain(c Core, base *url.URL, raw []byte) (Opened, error) {
+	return Open(context.Background(), c, base, raw, Headers{})
 }
 
 func mustURL(t *testing.T, s string) *url.URL {
@@ -124,7 +147,7 @@ func TestProgressiveFixturesBuildTheirResources(t *testing.T) {
 	}
 	for _, c := range cases {
 		fc := &fakeCore{}
-		got, err := Open(fc, mustURL(t, "https://example.com"), planOf(t, c.fixture, nil))
+		got, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, c.fixture, nil))
 		if err != nil {
 			t.Errorf("%s: Open: %v", c.fixture, err)
 			continue
@@ -152,7 +175,7 @@ func TestProgressiveFixturesBuildTheirResources(t *testing.T) {
 
 func TestEverySubtitleAndFontURLIsRewrittenToItsLoopbackURL(t *testing.T) {
 	fc := &fakeCore{}
-	got, err := Open(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", nil))
+	got, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +214,7 @@ func TestTheSelectedSubtitleArtifactIsRewrittenToo(t *testing.T) {
 	raw := planOf(t, "direct-decision_response.json", func(p map[string]any) {
 		p["subtitle"].(map[string]any)["artifact"] = map[string]any{"url": artifact, "mime_type": "text/vtt", "format": "vtt", "timing_origin_seconds": 0}
 	})
-	got, err := Open(fc, mustURL(t, "https://example.com"), raw)
+	got, err := openPlain(fc, mustURL(t, "https://example.com"), raw)
 	if err != nil {
 		t.Fatalf("a plan with a selected sidecar subtitle must open: %v", err)
 	}
@@ -217,7 +240,7 @@ func TestHLSPlansBuildTheMasterAndSegmentResources(t *testing.T) {
 	segment := device.Resource{Path: hlsPath + "/segment", Child: true, Query: device.QueryAny}
 	for _, fixture := range []string{"hls-subtitle-rendition-decision_response.json", "hls-subtitle-renditions-all-decision_response.json", "learned-limit-decision_response.json"} {
 		fc := &fakeCore{}
-		got, err := Open(fc, mustURL(t, "https://example.com"), planOf(t, fixture, nil))
+		got, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, fixture, nil))
 		if err != nil {
 			t.Errorf("%s: Open: %v", fixture, err)
 			continue
@@ -264,10 +287,10 @@ func coveredBy(rs []device.Resource, p string) bool {
 func TestSiblingSessionsAndTheConnectionReadMatchNoResource(t *testing.T) {
 	const other = "22222222-2222-4222-8222-222222222222"
 	fcP, fcH := &fakeCore{}, &fakeCore{}
-	if _, err := Open(fcP, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", nil)); err != nil {
+	if _, err := openPlain(fcP, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", nil)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(fcH, mustURL(t, "https://example.com"), planOf(t, "learned-limit-decision_response.json", nil)); err != nil {
+	if _, err := openPlain(fcH, mustURL(t, "https://example.com"), planOf(t, "learned-limit-decision_response.json", nil)); err != nil {
 		t.Fatal(err)
 	}
 	progressive, hls := fcP.routes[0].Resources, fcH.routes[0].Resources
@@ -309,7 +332,7 @@ func TestParallelRangeURLIsRemovedAndHeaderRefreshStays(t *testing.T) {
 		s["parallel_range_url"] = "https://media.example.net/stream/" + session
 		s["header_refresh_url"] = refresh
 	})
-	got, err := Open(fc, mustURL(t, "https://example.com"), raw)
+	got, err := openPlain(fc, mustURL(t, "https://example.com"), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,15 +363,15 @@ func TestUnknownMediaStringRejectsThePlan(t *testing.T) {
 	}
 	for name, edit := range cases {
 		fc := &fakeCore{}
-		_, err := Open(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", edit))
+		_, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", edit))
 		if !errors.Is(err, device.ErrNotRunnable) {
 			t.Errorf("%s: error %v, want plan_not_runnable", name, err)
 		}
 		if len(fc.routes) != 0 {
 			t.Errorf("%s: a route was opened for a plan that must be rejected", name)
 		}
-		if len(fc.abandoned) != 1 || fc.abandoned[0][1] != "no_path" {
-			t.Errorf("%s: abandoned = %v, want the plan abandoned once", name, fc.abandoned)
+		if len(fc.failed) != 1 || fc.failed[0][1] != "no_path" {
+			t.Errorf("%s: failed opens = %v, want the open failed once", name, fc.failed)
 		}
 	}
 }
@@ -368,7 +391,7 @@ func TestMediaOffTheBaseOriginOrOffTheMediaRoutesRejectsThePlan(t *testing.T) {
 	}
 	for name, u := range cases {
 		fc := &fakeCore{}
-		_, err := Open(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", func(p map[string]any) {
+		_, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", func(p map[string]any) {
 			p["stream"].(map[string]any)["url"] = u
 		}))
 		if !errors.Is(err, device.ErrNotRunnable) || len(fc.routes) != 0 {
@@ -390,7 +413,7 @@ func TestBasePathIsStrippedOnce(t *testing.T) {
 	}
 	for _, c := range cases {
 		fc := &fakeCore{}
-		_, err := Open(fc, base, planOf(t, "decision_response.json", func(p map[string]any) {
+		_, err := openPlain(fc, base, planOf(t, "decision_response.json", func(p map[string]any) {
 			p["stream"].(map[string]any)["url"] = c.streamURL
 		}))
 		switch {
@@ -406,8 +429,8 @@ func TestBasePathIsStrippedOnce(t *testing.T) {
 
 func TestQueryOnTheStreamURLTravelsOnTheLoopbackURL(t *testing.T) {
 	fc := &fakeCore{}
-	got, err := Open(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", func(p map[string]any) {
-		p["stream"].(map[string]any)["url"] = "/stream/" + session + "?st=TOKEN&x=1"
+	got, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", func(p map[string]any) {
+		p["stream"].(map[string]any)["url"] = "/stream/" + session + "?x=1"
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -423,8 +446,147 @@ func TestQueryOnTheStreamURLTravelsOnTheLoopbackURL(t *testing.T) {
 	if err := json.Unmarshal(got.Plan, &out); err != nil {
 		t.Fatal(err)
 	}
-	if want := loop + stream("") + "?st=TOKEN&x=1"; out.Stream.URL != want {
+	if want := loop + stream("") + "?x=1"; out.Stream.URL != want {
 		t.Errorf("stream.url is %q, want %q", out.Stream.URL, want)
+	}
+}
+
+// A signed st or token query would travel on the loopback URL and work off the device, so a
+// Direct plan that holds one is refused wherever it sits, and the refusal names no value.
+func TestSignedQueryRefusesADirectPlan(t *testing.T) {
+	const secret = "SIGNEDVALUE"
+	cases := map[string]func(p map[string]any){
+		"st on the stream URL": func(p map[string]any) {
+			p["stream"].(map[string]any)["url"] = "/stream/" + session + "?st=" + secret + "&x=1"
+		},
+		"token on the stream URL": func(p map[string]any) {
+			p["stream"].(map[string]any)["url"] = "/stream/" + session + "?x=1&token=" + secret
+		},
+		"an encoded st key": func(p map[string]any) { p["stream"].(map[string]any)["url"] = "/stream/" + session + "?%73t=" + secret },
+		"st on a subtitle track URL": func(p map[string]any) {
+			inventory(p)[0].(map[string]any)["url"] = "/stream/" + session + "/subtitles/0.vtt?file_id=42&st=" + secret
+		},
+		"token on a font bundle URL": func(p map[string]any) {
+			inventory(p)[1].(map[string]any)["font_bundle_url"] = "/stream/" + session + "/subtitles/1/fonts?file_id=42&embedded_stream_index=0&token=" + secret
+		},
+		"st on the subtitle artifact": func(p map[string]any) {
+			p["subtitle"].(map[string]any)["artifact"] = map[string]any{"url": "/stream/" + session + "/subtitles/1.vtt?file_id=42&st=" + secret}
+		},
+	}
+	for name, edit := range cases {
+		fc := &fakeCore{}
+		got, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", edit))
+		if !errors.Is(err, device.ErrNotRunnable) {
+			t.Errorf("%s: error %v, want plan_not_runnable", name, err)
+			continue
+		}
+		if len(fc.routes) != 0 || len(fc.failed) != 1 || got.Staged != nil || got.Failed.Serial == 0 {
+			t.Errorf("%s: %d routes staged, failed opens %v, staged %v: want none staged and the open failed once", name, len(fc.routes), fc.failed, got.Staged)
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "?") {
+			t.Errorf("%s: the error %q holds the value or a query", name, err)
+		}
+	}
+	// A Regular plan passes through unchanged, signed query included.
+	fc := &fakeCore{}
+	regular := []byte(`{"plan_id":"p","session_id":"s","media_transport":"regular","stream":{"url":"/stream/` + session + `?st=` + secret + `"}}`)
+	got, err := openPlain(fc, mustURL(t, "https://example.com"), regular)
+	if err != nil || string(got.Plan) != string(regular) || len(fc.failed) != 0 {
+		t.Errorf("a Regular plan with st gave %v, plan %s, failed %v, want it unchanged", err, got.Plan, fc.failed)
+	}
+}
+
+// inventory returns the plan's subtitle inventory entries.
+func inventory(p map[string]any) []any { return p["subtitle"].(map[string]any)["inventory"].([]any) }
+
+func TestStreamHeadersGoOnTheStreamResourcesOnly(t *testing.T) {
+	fc := &fakeCore{}
+	route := http.Header{"Authorization": {"Bearer tok"}, "X-Silo-Device-Id": {"dev"}}
+	got, err := Open(context.Background(), fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", func(p map[string]any) {
+		p["stream"].(map[string]any)["headers"] = map[string]any{"x-plan": "PLANHDRVALUE", "Authorization": "Bearer plan"}
+	}), Headers{Route: route})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := fc.routes[0]
+	if !reflect.DeepEqual(r.Headers, route) {
+		t.Errorf("route headers = %v, want %v", r.Headers, route)
+	}
+	if want := (http.Header{"X-Plan": {"PLANHDRVALUE"}, "Authorization": {"Bearer plan"}}); !reflect.DeepEqual(r.Resources[0].Headers, want) {
+		t.Errorf("stream resource headers = %v, want the plan's own %v", r.Resources[0].Headers, want)
+	}
+	for i, res := range r.Resources[1:] {
+		if res.Headers != nil {
+			t.Errorf("resource %d (a subtitle or font) carries headers %v", i+1, res.Headers)
+		}
+	}
+	if got.Resources != len(r.Resources) || got.StreamResources != 1 {
+		t.Errorf("Resources %d StreamResources %d, want %d and 1", got.Resources, got.StreamResources, len(r.Resources))
+	}
+	var out struct {
+		Stream struct {
+			Headers map[string]any `json:"headers"`
+		} `json:"stream"`
+	}
+	if err := json.Unmarshal(got.Plan, &out); err != nil || out.Stream.Headers == nil || len(out.Stream.Headers) != 0 {
+		t.Errorf("the returned plan's stream.headers is %v (%v), want {}", out.Stream.Headers, err)
+	}
+	if strings.Contains(string(got.Plan), "Bearer") || strings.Contains(string(got.Plan), "PLANHDRVALUE") {
+		t.Errorf("the returned plan holds a header value: %s", got.Plan)
+	}
+}
+
+func TestTheAppsStreamHeadersReplaceThePlansOwn(t *testing.T) {
+	plan := func(p map[string]any) { p["stream"].(map[string]any)["headers"] = map[string]any{"X-Plan": "p1"} }
+	cases := []struct {
+		name string
+		hdr  Headers
+		want http.Header
+	}{
+		{"absent keeps the plan's own", Headers{}, http.Header{"X-Plan": {"p1"}}},
+		{"given replaces it", Headers{Stream: http.Header{"X-App": {"a"}}, StreamSet: true}, http.Header{"X-App": {"a"}}},
+		{"an empty set empties it", Headers{Stream: http.Header{}, StreamSet: true}, nil},
+	}
+	for _, c := range cases {
+		fc := &fakeCore{}
+		if _, err := Open(context.Background(), fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", plan), c.hdr); err != nil {
+			t.Fatal(err)
+		}
+		if got := fc.routes[0].Resources[0].Headers; !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: stream resource headers = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestAPlanWhoseStreamHeadersCannotBeSentIsNotRunnable(t *testing.T) {
+	for name, headers := range map[string]any{
+		"a CR in a value": map[string]any{"X-A": "a\r\nb"},
+		"a Host name":     map[string]any{"Host": "evil"},
+		"a number":        map[string]any{"X-A": 1},
+		"not an object":   []any{"X-A"},
+		"a repeated name": map[string]any{"x-a": "1", "X-A": "2"},
+	} {
+		fc := &fakeCore{}
+		_, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", func(p map[string]any) {
+			p["stream"].(map[string]any)["headers"] = headers
+		}))
+		if !errors.Is(err, ErrStreamHeaders) || !errors.Is(err, device.ErrNotRunnable) || len(fc.routes) != 0 || len(fc.failed) != 1 {
+			t.Errorf("%s: error %v, %d routes, failed %v, want plan_not_runnable with no stage and one failed open", name, err, len(fc.routes), fc.failed)
+		}
+		if err != nil && (strings.Contains(err.Error(), "evil") || strings.Contains(err.Error(), "\r")) {
+			t.Errorf("%s: the error holds a header value: %q", name, err)
+		}
+	}
+}
+
+func TestAnHLSPlanGivesTwoStreamResources(t *testing.T) {
+	fc := &fakeCore{}
+	got, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "learned-limit-decision_response.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.StreamResources != 2 {
+		t.Errorf("StreamResources = %d, want the master and the segment directory", got.StreamResources)
 	}
 }
 
@@ -440,7 +602,7 @@ func TestRegularPlanOpensARegularRouteAndPassesThrough(t *testing.T) {
 	if err := json.Unmarshal(raw, &d); err != nil {
 		t.Fatal(err)
 	}
-	got, err := Open(fc, mustURL(t, "https://example.com"), d.PlaybackPlan)
+	got, err := openPlain(fc, mustURL(t, "https://example.com"), d.PlaybackPlan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +627,7 @@ func TestNeedAndPacingComeFromThePlan(t *testing.T) {
 	}
 	for _, c := range cases {
 		fc := &fakeCore{}
-		if _, err := Open(fc, mustURL(t, "https://example.com"), planOf(t, c.fixture, nil)); err != nil {
+		if _, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, c.fixture, nil)); err != nil {
 			t.Errorf("%s: %v", c.fixture, err)
 			continue
 		}
@@ -494,7 +656,7 @@ func TestInputThatIsNoPlanIsInvalid(t *testing.T) {
 	}
 	for name, raw := range cases {
 		fc := &fakeCore{}
-		if _, err := Open(fc, mustURL(t, "https://example.com"), raw); !errors.Is(err, device.ErrInvalid) {
+		if _, err := openPlain(fc, mustURL(t, "https://example.com"), raw); !errors.Is(err, device.ErrInvalid) {
 			t.Errorf("%s: error %v, want invalid_argument", name, err)
 		}
 		if len(fc.routes) != 0 {
@@ -503,14 +665,14 @@ func TestInputThatIsNoPlanIsInvalid(t *testing.T) {
 	}
 }
 
-func TestACoreRefusalPassesThroughWithoutAbandon(t *testing.T) {
+func TestACoreRefusalPassesThroughWithoutFailOpen(t *testing.T) {
 	fc := &fakeCore{err: device.ErrNotRunnable}
-	_, err := Open(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", nil))
+	_, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", nil))
 	if !errors.Is(err, device.ErrNotRunnable) {
 		t.Errorf("error %v, want the core's plan_not_runnable", err)
 	}
-	if len(fc.abandoned) != 0 {
-		t.Errorf("abandoned = %v, want none: the core already raised the route's action", fc.abandoned)
+	if len(fc.failed) != 0 {
+		t.Errorf("failed opens = %v, want none: the core already raised the route's action", fc.failed)
 	}
 }
 
@@ -524,9 +686,36 @@ func TestNoErrorTextHoldsAQueryOrAToken(t *testing.T) {
 		"bad route":      func(p map[string]any) { p["stream"].(map[string]any)["url"] = "/api/v2/other?st=" + secret },
 	}
 	for name, edit := range cases {
-		_, err := Open(&fakeCore{}, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", edit))
+		_, err := openPlain(&fakeCore{}, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", edit))
 		if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "?") {
 			t.Errorf("%s: error %q must exist and hold no query or token", name, err)
 		}
+	}
+}
+
+func TestOpenStagesTheRouteAndLeavesItInactive(t *testing.T) {
+	fc := &fakeCore{}
+	got, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fc.staged) != 1 || got.Staged != Staged(fc.staged[0]) || fc.staged[0].activated || fc.staged[0].discarded {
+		t.Errorf("staged = %+v, want one stage that Open neither activated nor discarded", fc.staged)
+	}
+	if got.MediaTransport != "direct" || got.Failed != (device.RouteRef{}) {
+		t.Errorf("transport %q failed %+v, want direct and no failed open", got.MediaTransport, got.Failed)
+	}
+}
+
+func TestAProjectionFailureNamesTheOpenTheCoreFailed(t *testing.T) {
+	fc := &fakeCore{}
+	got, err := openPlain(fc, mustURL(t, "https://example.com"), planOf(t, "decision_response.json", func(p map[string]any) {
+		p["stream"].(map[string]any)["url"] = "https://cdn.example.net/api/v2/stream/x"
+	}))
+	if !errors.Is(err, device.ErrNotRunnable) {
+		t.Fatalf("error %v, want plan_not_runnable", err)
+	}
+	if got.Staged != nil || got.Failed.ID != got.PlanID || got.Failed.Serial == 0 || got.SessionID != session {
+		t.Errorf("Open returned %+v, want the plan's identity, no stage and the failed open's ref", got)
 	}
 }
